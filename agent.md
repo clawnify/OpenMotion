@@ -37,6 +37,48 @@ The editor reloads the preview after your write and keeps the playhead where
 it was. When the user has unsaved edits it asks them before taking your
 version, so a write never silently replaces their work.
 
+## The brand
+
+The user can save a brand once (the Brand page, `/brand`): colours by role,
+a heading and a body font, a logo, and notes. Read it with `GET /api/brand`
+before you write or restyle a video:
+
+```json
+{ "set": true, "background": "#fff8ef", "text": "#1d1a16", "accent": "#e4572e",
+  "secondary": "#2e86ab", "heading_font": "Playfair Display", "body_font": "Inter",
+  "logo_asset_id": "5b1d…", "logo": { "id": "5b1d…", "key": "acme-logo.svg", … },
+  "notes": "Calm. No exclamation marks." }
+```
+
+When `set` is true:
+
+- **Colours are strict.** Use the hex values as given, for the role they
+  name: `background` behind everything (keep a light brand light), `text` for
+  copy, `accent` for the one thing to look at, `secondary` for the rest. A
+  lighter or darker shade of one (same hue), or one at an opacity, is fine,
+  and so are greys, black and white (shadows, scrims). Do not invent a new
+  hue. A field that is `null` is free.
+- **Fonts are strict.** Name them in `font-family` exactly as given, with a
+  generic fallback: `font-family:'Playfair Display',serif`. The renderer
+  fetches any Google Fonts family by that name; do not add a `<link>` for it.
+- **The logo** is `assets/<logo.key>`. Show it where the notes say, or at the
+  start and the end. Never stretch it: set one of width or height.
+- **Notes** are the user's own do's and don'ts: follow them.
+- Sizes, layout and motion stay yours: the brand pins colour and type, not
+  the frame.
+
+A new video made in the app already starts in the brand. A colour outside it
+comes back in `lint` as the warning `off_brand_color` (see Lint): fix it,
+unless the user asked for that colour.
+
+The user can also set it from the chat ("our colours are …"):
+`PUT /api/brand` with only the fields to change, `null` to clear one:
+`{ background, text, accent, secondary }` as `#rrggbb`,
+`{ heading_font, body_font }` as Google Fonts family names (a name Google
+Fonts does not know is refused with 400: names are case sensitive),
+`logo_asset_id` (an image asset), `notes`. `DELETE /api/brand` clears it.
+Changing the brand does not restyle existing videos: offer to, one at a time.
+
 ## Composition format (HyperFrames)
 
 A composition is one HTML fragment with a root element carrying
@@ -126,9 +168,12 @@ duration }]`. A sound also carries `loudness` and `peak_at` (see Music and sound
 effects).
 Use the exact `key` in `assets/<key>`. You can upload too: a multipart
 `POST /api/assets` with the file in the field `file` (and `duration` in seconds
-for a video or sound, when you know it). The key is made from the file name,
-lowercased and de-duplicated, so reference the `key` the response returns, not
-the name you sent.
+for a video or sound, when you know it), up to 30 MB. A bigger file goes as the
+body itself, which the app streams to storage: `POST /api/assets?name=clip.mp4`
+(and `&duration=` when you know it) with the file's `Content-Type`, e.g.
+`curl --data-binary @clip.mp4 -H "Content-Type: video/mp4"`. The key is made
+from the file name, lowercased, plus a short random suffix (`clip-3fa9c2d1.mp4`),
+so reference the `key` the response returns, not the name you sent.
 
 When the user attaches an image in the dashboard chat ("put my face at the
 bottom"), upload it with `call_app_api`'s `files`; the bytes go straight to the
@@ -201,6 +246,76 @@ example a caption "AI-generated presenter" in the video or in the post.
 **Not connected:** a 409 names the missing service. On Clawnify the user
 connects fal.ai or ElevenLabs under Integrations; self-hosted, the app reads
 `FAL_KEY` and `ELEVENLABS_API_KEY`.
+
+## Captions from the voice
+
+Most people watch with the sound off, so a video with a voice gets captions,
+timed to the words. Never time them by guessing or by dividing the script
+evenly: every voice can carry the time of each word it speaks.
+
+- **Speech made here has them.** The asset from `POST /api/speech` comes back
+  with `words: [{ text, start, end }]` (seconds into the file), and a
+  presenter video made from that voice carries the same words.
+- **A recording or video they uploaded** gets them with
+  `POST /api/assets/{id}/transcribe` (optional `{ language: "en" }`; it is
+  detected when left out). It uses their ElevenLabs account, like speech, and
+  takes a few seconds for a minute of audio. Files over 50 MB are refused. An
+  empty `words` list means nobody speaks in it. A 502 saying the key "is
+  missing the permission speech_to_text" means their ElevenLabs key is
+  restricted: nothing was charged; they turn on Speech to Text for that key
+  in ElevenLabs, then ask again.
+- `GET /api/assets` shows `word_count` per asset (`null`: no timings yet);
+  `GET /api/assets/{id}` has the words.
+
+Then ask for the lines, timed for the video:
+`GET /api/assets/{id}/captions?offset=<the voice clip's data-start>&max_words=4`.
+It answers `lines: [{ text, start, end, until, words }]`, already moved to video
+time. `until` is when the line leaves: the next line's start after a short gap
+(so captions don't blink), else 0.2 s after its last word.
+A line never runs across a sentence end, a comma or a pause of 150 ms or more,
+and a longer phrase is spread evenly over lines of at most `max_words`
+(2 to 3 for a punchy short, 3 to 5 conversational, 4 to 6 calm). Paste the
+lines into the composition as they come:
+
+```html
+<div id="captions" class="clip" data-start="0" data-duration="31.6" data-track-index="8"
+     style="position:absolute;left:60px;right:60px;bottom:520px;text-align:center;
+            color:#fff;font:800 64px/1.15 sans-serif;text-shadow:0 2px 12px rgba(0,0,0,.6)"></div>
+<script>
+  // From GET /api/assets/{voice}/captions?offset=0, unchanged.
+  var LINES = [{ "text": "Plan the week", "start": 0.21, "end": 0.98, "until": 1.02 },
+               { "text": "in one minute.", "start": 1.02, "end": 1.9, "until": 2.1 }];
+  var box = document.getElementById("captions");
+  LINES.forEach(function (line, i) {
+    var el = document.createElement("div");
+    el.textContent = line.text;
+    el.style.cssText = "position:absolute;left:0;right:0;bottom:0;opacity:0";
+    box.appendChild(el);
+    tl.fromTo(el, { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.18, ease: "power2.out" }, line.start);
+    tl.set(el, { opacity: 0 }, line.until);
+  });
+</script>
+```
+
+The script goes after `tl` is made and before it is registered. Rules that keep
+captions readable and right in the render:
+
+- **One line on screen at a time**, and every line ends with a `tl.set` that
+  hides it at its `until`: a fade alone leaves it visible if the playhead
+  lands mid-fade.
+- **Place them in the safe area**: in a vertical video, the lower middle
+  (about 500 to 700 px from the bottom), clear of the platform's buttons and
+  caption bar; in a landscape one, 80 to 120 px from the bottom. Never over a
+  face: move them above a presenter's head or to the other half in a split.
+- **Size for a phone:** 56 to 80 px in a 1080-wide video, heavy weight, with a
+  shadow or a backing so they read on any frame. Keep each line inside the
+  frame (left and right insets, as above); shorten `max_words` rather than
+  shrinking the type.
+- **Style to the tone.** A launch can pop each line in (`back.out`); a calm
+  explainer fades. For a word-by-word highlight, use each line's `words` the
+  same way, one span per word, each lit at its own `start`.
+- **If the voice clip moves**, ask for the lines again with its new
+  `data-start`: the timings follow the offset you pass, not the clip.
 
 ## Music and sound effects (generated)
 
@@ -310,6 +425,14 @@ viewer at (`focus`), and the one action that reaches the next state:
 | `type` | camera on the field, cursor clicks in, the text goes in | 4.5 s (at least 2.5) |
 
 The last step usually has no action: 2 to 3 s to look at the result.
+
+The camera zooms in only where the cursor is about to act: a viewer reads a
+zoom as "a click is coming here". So a `focus` that holds the step's action (a
+row whose button is clicked) zooms to it, and a `focus` with no action inside it
+(a result to look at, or a step that then clicks somewhere else) is a spotlight
+instead: the page dims around it and a ring marks it, the camera stays wide, and
+the spotlight goes when the cursor sets off for the action. To end on a zoom,
+end on an action, such as opening the record the video is about.
 
 **Make it from the link, in this app.** You need no browser of your own: the
 app walks the page in a real browser on Clawnify's capture service.
@@ -455,10 +578,16 @@ captions only to a demo you will not rebuild.
 | POST | `/api/compositions/screen-demo` | Build a product demo from stills you already have |
 | PUT  | `/api/compositions/{id}` | Update any of `name/description/html/fps` → the row with `lint` |
 | DELETE | `/api/compositions/{id}` | Delete |
-| GET  | `/api/assets` | List the media library (a sound with its `loudness` and `peak_at`) |
-| GET  | `/api/assets/{id}` | One asset; measures an older sound on its first read |
+| GET  | `/api/brand` | The brand: colours, fonts, logo (with its `key`), notes, and `set` |
+| PUT  | `/api/brand` | Change any brand field (partial; `null` clears) → the brand |
+| DELETE | `/api/brand` | Clear the brand |
+| GET  | `/api/assets` | List the media library (a sound with its `loudness` and `peak_at`, a voice with its `word_count`) |
+| POST | `/api/assets` | Upload: multipart field `file` (30 MB), or the file as the body with `?name=` |
+| GET  | `/api/assets/{id}` | One asset, with its `words`; measures an older sound on its first read |
+| POST | `/api/assets/{id}/transcribe` | The words spoken in a sound or video, with their times `{ language? }` |
+| GET  | `/api/assets/{id}/captions` | Its words as caption lines: `?offset=` (the clip's `data-start`), `?max_words=` |
 | GET  | `/api/voices` | The user's ElevenLabs voices: `?search=`, `?category=`, `?page_token=` |
-| POST | `/api/speech` | Script to speech `{ voice_id, script }` → an MP3 asset |
+| POST | `/api/speech` | Script to speech `{ voice_id, script }` → an MP3 asset with its `words` |
 | POST | `/api/music` | A music bed from a prompt `{ prompt, seconds }` → an MP3 asset |
 | POST | `/api/sound-effects` | A sound effect from a prompt `{ prompt }` → an MP3 asset |
 | POST | `/api/presenters` | Photo + voice clip to a talking-head video `{ image_asset_id, audio_asset_id, consent: true }` → the job at once |
@@ -472,7 +601,8 @@ captions only to a demo you will not rebuild.
 
 1. Read the brief. Pick dimensions (1920×1080 landscape, 1080×1080 square,
    1080×1920 vertical/reel) from the use case.
-2. `GET /api/assets` to see the user's logo / demo clips and their `key`s.
+2. `GET /api/brand` (see The brand) and `GET /api/assets` to see the user's
+   logo / demo clips and their `key`s.
 3. Write the composition HTML, referencing media as `assets/<key>`, and
    `POST /api/compositions` (or `PUT` to revise an existing one).
 4. Read `lint` in the response (see Lint). If `errors` is above 0, fix each
@@ -499,7 +629,8 @@ is the line in the HTML you sent. `findings` lists at most 10, errors first;
 the counts cover all of them. `lint` is `null` when the HTML is empty.
 
 Fix every error before you report back. Warnings are worth fixing when the fix
-is small. The editor shows the same list to the user as an "issues" badge, with
+is small. One warning is the app's own, not HyperFrames': `off_brand_color`, a
+colour whose hue is in none of the brand's colours (only when a brand is set). The editor shows the same list to the user as an "issues" badge, with
 an "Ask AI to fix" button that sends you the findings.
 
 Two HyperFrames rules are never reported, because their fix (move a scene into

@@ -6,13 +6,16 @@ import {
   getUpload,
   getUploadRange,
   getUploadBytes,
+  getUploadBlob,
   deleteUpload,
   makeKey,
 } from "./uploads";
 import { startRender, type RenderAsset, type RenderIO } from "./render";
 import { settle, type RenderJob, type SettleIO } from "./exports";
 import { compositionLength, withLength } from "../shared/length";
+import { type Word, groupWords, parseWords } from "../shared/words";
 import { lintComposition } from "./lint";
+import { EMPTY_BRAND, FONT_NAME, HEX, fontFamiliesIn, googleFontsHref, hasBrand, normalHex, type Brand } from "../shared/brand";
 import { z } from "zod";
 import { type ScreenDemoOptions, screenDemoHtml, screenDemoProblems, defaultSeconds, demoSpecOf, fitSeconds, minimumSeconds, replaceDemoSteps, withDemoSpec } from "../shared/screen-demo";
 import { capturePage, outlinePage, getVideoRender, stageFile, startVideoRender, ClawnifyServicesError, type CaptureStep, type CapturedPage } from "@clawnify/services";
@@ -31,6 +34,7 @@ import {
   soundEffect,
   speak,
   submitAurora,
+  transcribe,
 } from "./providers";
 import {
   DEFAULT_MAX_SECONDS,
@@ -97,7 +101,7 @@ app.get("/api/compositions", async (c) => {
 // The writes answer the same way, so whoever wrote it, the agent or the
 // editor, learns in the same response what will render wrong.
 async function withLint(row: Composition) {
-  return { ...row, lint: await lintComposition(row.html) };
+  return { ...row, lint: await lintComposition(row.html, await loadBrand()) };
 }
 
 app.get("/api/compositions/:id", async (c) => {
@@ -455,6 +459,105 @@ app.get("/api/compositions/:id/preview", async (c) => {
   return c.html(previewDoc(row.html));
 });
 
+// ── Brand ────────────────────────────────────────────────────────────
+// One row or none (shared/brand.ts says what each field is for). The agent
+// reads it before it writes a video, a new video starts in it, and the lint
+// checks colours against it.
+
+async function loadBrand(): Promise<Brand | null> {
+  const row = await get<Brand>("SELECT * FROM brand WHERE id = 1");
+  return row ? { ...EMPTY_BRAND, ...row } : null;
+}
+
+// The brand with its logo's asset, so whoever reads it can reference the
+// logo as `assets/<key>` straight away. `set` is false while it says nothing.
+async function brandView() {
+  const brand = (await loadBrand()) ?? EMPTY_BRAND;
+  const logo = brand.logo_asset_id
+    ? await get<Asset>("SELECT id, key, name, content_type FROM assets WHERE id = ?", [brand.logo_asset_id])
+    : null;
+  return { ...brand, set: hasBrand(brand), logo };
+}
+
+app.get("/api/brand", async (c) => c.json(await brandView()));
+
+const color = z
+  .string()
+  .transform(normalHex)
+  .refine((v) => HEX.test(v), "a colour is #rrggbb")
+  .nullable();
+const font = z
+  .string()
+  .transform((v) => v.trim())
+  .refine((v) => FONT_NAME.test(v), "a font is a Google Fonts family name, e.g. Playfair Display")
+  .nullable();
+const brandBody = z
+  .object({
+    background: color,
+    text: color,
+    accent: color,
+    secondary: color,
+    heading_font: font,
+    body_font: font,
+    logo_asset_id: z.string().nullable(),
+    notes: z.string().max(4000),
+  })
+  .partial()
+  .strict();
+
+/**
+ * Whether Google Fonts knows the family. The renderer fetches a font by its
+ * exact name and quietly falls back to a system font when the name is wrong
+ * ("inter", "Monsterrat"), so a wrong name is caught here, when it is typed.
+ * null when Google Fonts cannot be reached: then the name is kept unchecked.
+ */
+async function googleFontExists(family: string): Promise<boolean | null> {
+  try {
+    const r = await fetch(googleFontsHref(family));
+    if (r.ok) return true;
+    return r.status === 400 ? false : null;
+  } catch {
+    return null;
+  }
+}
+
+// Partial: what the body leaves out stays as it is, null clears a field.
+app.put("/api/brand", async (c) => {
+  const parsed = brandBody.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "Invalid brand", problems: problems(parsed.error) }, 400);
+  const b = parsed.data;
+  const warnings: string[] = [];
+  for (const field of ["heading_font", "body_font"] as const) {
+    const name = b[field];
+    if (!name) continue;
+    const known = await googleFontExists(name);
+    if (known === false) {
+      return c.json({ error: `${name} is not a Google Fonts family. Names are case sensitive: check it on fonts.google.com.` }, 400);
+    }
+    if (known === null) warnings.push(`Could not reach Google Fonts to check ${name}; kept as typed.`);
+  }
+  if (b.logo_asset_id) {
+    const logo = await get<Asset>("SELECT content_type FROM assets WHERE id = ?", [b.logo_asset_id]);
+    if (!logo) return c.json({ error: "logo_asset_id: no such asset" }, 400);
+    if (!logo.content_type.startsWith("image/")) return c.json({ error: "logo_asset_id: the logo must be an image" }, 400);
+  }
+  const next = { ...((await loadBrand()) ?? EMPTY_BRAND), ...b };
+  await run(
+    `INSERT INTO brand (id, background, text, accent, secondary, heading_font, body_font, logo_asset_id, notes, updated_at)
+     VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT (id) DO UPDATE SET background = excluded.background, text = excluded.text, accent = excluded.accent,
+       secondary = excluded.secondary, heading_font = excluded.heading_font, body_font = excluded.body_font,
+       logo_asset_id = excluded.logo_asset_id, notes = excluded.notes, updated_at = excluded.updated_at`,
+    [next.background, next.text, next.accent, next.secondary, next.heading_font, next.body_font, next.logo_asset_id, next.notes],
+  );
+  return c.json({ ...(await brandView()), ...(warnings.length ? { warnings } : {}) });
+});
+
+app.delete("/api/brand", async (c) => {
+  await run("DELETE FROM brand WHERE id = 1");
+  return c.json(await brandView());
+});
+
 // ── Assets (media library) ───────────────────────────────────────────
 
 interface Asset {
@@ -464,42 +567,105 @@ interface Asset {
   content_type: string;
   size: number;
   created_at: string;
+  /** JSON word timings (shared/words.ts); null when the asset has none. */
+  words?: string | null;
 }
 
+/** One asset as the API shows it: its words as a list. */
+function assetOut<T extends Asset>(row: T) {
+  return { ...row, words: parseWords(row.words) };
+}
+
+// The library. Word timings can run to thousands of words, so the list says
+// how many there are and GET /api/assets/:id has them.
 app.get("/api/assets", async (c) => {
   const rows = await query<Asset>("SELECT * FROM assets ORDER BY created_at DESC");
-  return c.json(rows);
+  return c.json(rows.map(({ words, ...row }) => ({ ...row, word_count: parseWords(words)?.length ?? null })));
 });
 
-app.post("/api/assets", async (c) => {
-  const body = await c.req.parseBody();
-  const file = body["file"];
-  if (!file || typeof file === "string") return c.json({ error: "No file provided" }, 400);
+// A multipart upload is parsed whole in memory, the file read again into a
+// buffer: about twice its size, in an isolate that has 128 MB. Past this it is
+// refused with a pointer to the raw upload below, which streams.
+const MULTIPART_MAX_BYTES = 30 * 1024 * 1024;
 
-  // Unique R2 key from the original name; suffix on collision.
-  let key = makeKey(file.name || "file");
-  const clash = await get<{ id: string }>("SELECT id FROM assets WHERE key = ?", [key]);
-  if (clash) {
-    const dot = key.lastIndexOf(".");
-    const suffix = lower8();
-    key = dot > 0 ? `${key.slice(0, dot)}-${suffix}${key.slice(dot)}` : `${key}-${suffix}`;
+// A sound is measured from its first MEASURE_BYTES only: the meter reads the
+// first 60 s (audio-measure MAX_SECONDS), which is 11.5 MB of 48 kHz 16-bit
+// stereo WAV and far less as MP3, and a long recording must not be held whole.
+const MEASURE_BYTES = 24 * 1024 * 1024;
+
+async function measureStored(key: string, size: number) {
+  const head = await getUploadRange(key, 0, size > 0 ? Math.min(size, MEASURE_BYTES) : MEASURE_BYTES);
+  if (!head) return null;
+  return measureAudio(new Uint8Array(await new Response(head.data).arrayBuffer()));
+}
+
+/** An R2 key from an original file name, with a random suffix. Checking that a
+ *  name is free and then writing it would race: a streamed upload runs for as
+ *  long as the transfer, so two uploads of one name would both find it free and
+ *  the second would overwrite the first's file. */
+function uploadKey(filename: string): string {
+  const key = makeKey(filename);
+  const dot = key.lastIndexOf(".");
+  const suffix = lower8();
+  return dot > 0 ? `${key.slice(0, dot)}-${suffix}${key.slice(dot)}` : `${key}-${suffix}`;
+}
+
+// Upload to the media library, two ways:
+// - raw: the file is the body, `Content-Type` its type, `?name=` its file
+//   name, `?duration=` its seconds. Streamed straight to storage, so any size
+//   the platform passes. What the editor sends.
+// - multipart: the file in the field `file` (and `duration`), what forms and
+//   agents send. Up to MULTIPART_MAX_BYTES.
+app.post("/api/assets", async (c) => {
+  const type = c.req.header("Content-Type") || "";
+  const length = Number(c.req.header("Content-Length"));
+  let name: string;
+  let contentType: string;
+  let durRaw: unknown;
+  let body: ReadableStream | ArrayBuffer;
+
+  if (/^multipart\/form-data/i.test(type)) {
+    if (length > MULTIPART_MAX_BYTES) {
+      return c.json(
+        {
+          error: `A form upload can be at most ${MULTIPART_MAX_BYTES / 1024 / 1024} MB. Send the file itself as the body instead, with its Content-Type and ?name=<file name>.`,
+        },
+        413,
+      );
+    }
+    const form = await c.req.parseBody();
+    const file = form["file"];
+    if (!file || typeof file === "string") return c.json({ error: "No file provided" }, 400);
+    name = file.name || "file";
+    contentType = file.type || "application/octet-stream";
+    durRaw = form["duration"];
+    body = await file.arrayBuffer();
+  } else {
+    name = c.req.query("name") || "";
+    if (!name) return c.json({ error: "Name the file: ?name=<file name>" }, 400);
+    // Storage takes a stream only when its length is known up front.
+    if (!(length > 0)) return c.json({ error: "Send the file with a Content-Length" }, 411);
+    const raw = c.req.raw.body;
+    if (!raw) return c.json({ error: "No file provided" }, 400);
+    contentType = type.split(";")[0].trim() || "application/octet-stream";
+    durRaw = c.req.query("duration");
+    body = raw;
   }
 
-  const data = await file.arrayBuffer();
-  const contentType = file.type || "application/octet-stream";
-  await putUpload(key, data, contentType);
+  const key = uploadKey(name);
+  const size = await putUpload(key, body, contentType);
 
   // Client-probed media length (seconds) — see schema note on assets.duration.
-  const durRaw = Number(body["duration"]);
-  const duration = Number.isFinite(durRaw) && durRaw > 0 ? durRaw : null;
+  const dur = Number(durRaw);
+  const duration = Number.isFinite(dur) && dur > 0 ? dur : null;
 
   // A sound is measured now, so an agent mixing it has its numbers at once.
-  const measure = contentType.startsWith("audio/") ? await measureAudio(new Uint8Array(data)) : undefined;
+  const measure = contentType.startsWith("audio/") ? await measureStored(key, size) : undefined;
 
   const res = await run(
     `INSERT INTO assets (key, name, content_type, size, duration, loudness, peak_at, measured_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ${measure === undefined ? "NULL" : "datetime('now')"})`,
-    [key, file.name || key, contentType, data.byteLength, duration, measure?.loudness ?? null, measure?.peak_at ?? null],
+    [key, name, contentType, size, duration, measure?.loudness ?? null, measure?.peak_at ?? null],
   );
   const row = await get<Asset>("SELECT * FROM assets WHERE rowid = ?", [res.lastInsertRowid]);
   return c.json(row, 201);
@@ -510,15 +676,14 @@ app.post("/api/assets", async (c) => {
 app.get("/api/assets/:id", async (c) => {
   const row = await get<Asset & { measured_at: string | null }>("SELECT * FROM assets WHERE id = ?", [c.req.param("id")]);
   if (!row) return c.json({ error: "Not found" }, 404);
-  if (row.measured_at || !row.content_type.startsWith("audio/")) return c.json(row);
-  const bytes = await getUploadBytes(row.key);
-  const measure = bytes ? await measureAudio(new Uint8Array(bytes)) : null;
+  if (row.measured_at || !row.content_type.startsWith("audio/")) return c.json(assetOut(row));
+  const measure = await measureStored(row.key, row.size);
   await run("UPDATE assets SET loudness = ?, peak_at = ?, measured_at = datetime('now') WHERE id = ?", [
     measure?.loudness ?? null,
     measure?.peak_at ?? null,
     row.id,
   ]);
-  return c.json(await get<Asset>("SELECT * FROM assets WHERE id = ?", [row.id]));
+  return c.json(assetOut((await get<Asset>("SELECT * FROM assets WHERE id = ?", [row.id]))!));
 });
 
 // Backfill a probed duration onto a legacy asset (self-healing library).
@@ -532,7 +697,7 @@ app.patch("/api/assets/:id", async (c) => {
   }
   const row = await get<Asset>("SELECT * FROM assets WHERE id = ?", [c.req.param("id")]);
   if (!row) return c.json({ error: "Not found" }, 404);
-  return c.json(row);
+  return c.json(assetOut(row));
 });
 
 app.delete("/api/assets/:id", async (c) => {
@@ -540,6 +705,7 @@ app.delete("/api/assets/:id", async (c) => {
   if (row) {
     await deleteUpload(row.key);
     await run("DELETE FROM assets WHERE id = ?", [row.id]);
+    await run("UPDATE brand SET logo_asset_id = NULL WHERE logo_asset_id = ?", [row.id]);
   }
   return c.json({ ok: true });
 });
@@ -800,13 +966,14 @@ app.post("/api/speech", async (c) => {
   const key = await providerKey(c.env, "elevenlabs");
   if (!key) return c.json(notConnected(c.env, "elevenlabs"), 409);
 
-  let audio: Uint8Array;
+  let speech: Awaited<ReturnType<typeof speak>>;
   try {
-    audio = await speak(key, { voiceId: b.voice_id, text: b.script, modelId: b.voice_model, voiceSettings: b.voice_settings });
+    speech = await speak(key, { voiceId: b.voice_id, text: b.script, modelId: b.voice_model, voiceSettings: b.voice_settings });
   } catch (err) {
     return c.json(providerFailure(err), 502);
   }
-  return c.json(await saveMp3(audio, "voice", b.name ?? `Voiceover - ${firstWords(b.script)}`), 201);
+  const asset = await saveMp3(speech.audio, "voice", b.name ?? `Voiceover - ${firstWords(b.script)}`, speech.words);
+  return c.json(asset && assetOut(asset), 201);
 });
 
 /** "Upbeat lo-fi beat, warm keys." -> "Upbeat lo-fi beat, warm keys" (a library name). */
@@ -815,15 +982,24 @@ function firstWords(text: string): string {
 }
 
 /** A generated MP3 into the media library, with its length read from the file. */
-async function saveMp3(audio: Uint8Array, folder: string, name: string): Promise<Asset | undefined> {
+async function saveMp3(audio: Uint8Array, folder: string, name: string, words?: Word[]): Promise<Asset | undefined> {
   const assetKey = `${folder}/${lower16()}.mp3`;
   await putUpload(assetKey, audio, "audio/mpeg");
   const id = lower16();
   const measure = await measureAudio(audio);
   await run(
-    `INSERT INTO assets (id, key, name, content_type, size, duration, loudness, peak_at, measured_at)
-     VALUES (?, ?, ?, 'audio/mpeg', ?, ?, ?, ?, datetime('now'))`,
-    [id, assetKey, `${name}.mp3`, audio.byteLength, audioDurationSeconds(audio), measure?.loudness ?? null, measure?.peak_at ?? null],
+    `INSERT INTO assets (id, key, name, content_type, size, duration, loudness, peak_at, measured_at, words)
+     VALUES (?, ?, ?, 'audio/mpeg', ?, ?, ?, ?, datetime('now'), ?)`,
+    [
+      id,
+      assetKey,
+      `${name}.mp3`,
+      audio.byteLength,
+      audioDurationSeconds(audio),
+      measure?.loudness ?? null,
+      measure?.peak_at ?? null,
+      words?.length ? JSON.stringify(words) : null,
+    ],
   );
   return get<Asset>("SELECT * FROM assets WHERE id = ?", [id]);
 }
@@ -835,7 +1011,11 @@ async function saveMp3(audio: Uint8Array, folder: string, name: string): Promise
  * paid for still lands in the library instead of being cut off.
  */
 async function generateMp3(c: Context, make: () => Promise<Uint8Array>, folder: string, name: string) {
-  const work = make().then((audio) => saveMp3(audio, folder, name));
+  return keepRunning(c, make().then((audio) => saveMp3(audio, folder, name)));
+}
+
+/** Let paid provider work finish (up to 30 s more) when the caller stops waiting. */
+function keepRunning<T>(c: Context, work: Promise<T>): Promise<T> {
   try {
     c.executionCtx.waitUntil(work.catch(() => undefined));
   } catch {
@@ -843,6 +1023,70 @@ async function generateMp3(c: Context, make: () => Promise<Uint8Array>, folder: 
   }
   return work;
 }
+
+/**
+ * The biggest file sent for transcription. The Worker holds it in memory to
+ * send it (128 MB in all): 50 MB is most of an hour of voice MP3, or a few
+ * minutes of 1080p video.
+ */
+const MAX_TRANSCRIBE_BYTES = 50 * 1024 * 1024;
+
+const transcribeBody = z
+  .object({
+    /** ISO 639-1 or 639-3 ("en", "ita"). Detected when omitted. */
+    language: z.string().min(2).max(3).optional(),
+  })
+  .strict();
+
+// The words spoken in a recording or video, with their times (ElevenLabs
+// speech to text), for captions. Speech made by POST /api/speech, and a
+// presenter made from it, have them already. Replaces any the asset had; an
+// empty list means nobody speaks in it.
+app.post("/api/assets/:id/transcribe", async (c) => {
+  const parsed = transcribeBody.safeParse(await c.req.json().catch(() => ({})));
+  if (!parsed.success) return c.json({ error: "Invalid transcribe request", problems: problems(parsed.error) }, 422);
+  const row = await get<Asset>("SELECT * FROM assets WHERE id = ?", [c.req.param("id")]);
+  if (!row) return c.json({ error: "Not found" }, 404);
+  if (!/^(audio|video)\//.test(row.content_type)) {
+    return c.json({ error: `Only sound and video can be transcribed, not ${row.content_type}.` }, 422);
+  }
+  if (row.size > MAX_TRANSCRIBE_BYTES) {
+    return c.json({ error: "The file is over 50 MB, too big to transcribe from the app. Upload the voice on its own as an MP3." }, 413);
+  }
+  const key = await providerKey(c.env, "elevenlabs");
+  if (!key) return c.json(notConnected(c.env, "elevenlabs"), 409);
+  const file = await getUploadBlob(row.key);
+  if (!file) return c.json({ error: "The file is missing from storage." }, 404);
+
+  let language: string | null;
+  try {
+    ({ language } = await keepRunning(
+      c,
+      transcribe(key, file, parsed.data.language).then(async (t) => {
+        await run("UPDATE assets SET words = ? WHERE id = ?", [JSON.stringify(t.words), row.id]);
+        return t;
+      }),
+    ));
+  } catch (err) {
+    return c.json(providerFailure(err), 502);
+  }
+  return c.json({ ...assetOut((await get<Asset>("SELECT * FROM assets WHERE id = ?", [row.id]))!), language });
+});
+
+// A voice's words as caption lines, timed for the video. ?max_words per line
+// (1 to 12, default 4); ?offset = where the clip plays in the video, its
+// data-start, added to every time.
+app.get("/api/assets/:id/captions", async (c) => {
+  const row = await get<Asset>("SELECT * FROM assets WHERE id = ?", [c.req.param("id")]);
+  if (!row) return c.json({ error: "Not found" }, 404);
+  const words = parseWords(row.words);
+  if (!words) {
+    return c.json({ error: "This asset has no word timings yet: POST /api/assets/:id/transcribe first.", asset_id: row.id }, 409);
+  }
+  const maxWords = Math.min(Math.max(Math.round(Number(c.req.query("max_words")) || 4), 1), 12);
+  const offset = Number(c.req.query("offset")) || 0;
+  return c.json({ asset_id: row.id, max_words: maxWords, offset, lines: groupWords(words, maxWords, offset) });
+});
 
 const musicBody = z
   .object({
@@ -1016,8 +1260,11 @@ function presenterIO(env: Bindings, falKey: string): PresenterIO {
     discard: (job) => deleteFalOutput(falKey, job.fal_request_id),
     async asset(key, size, job) {
       await run(
-        "INSERT OR IGNORE INTO assets (id, key, name, content_type, size, duration) VALUES (?, ?, ?, 'video/mp4', ?, ?)",
-        [lower16(), key, presenterAssetName(job.name), size, job.audio_seconds],
+        // The presenter speaks the voice clip from its first frame, so the
+        // clip's word timings are the video's.
+        `INSERT OR IGNORE INTO assets (id, key, name, content_type, size, duration, words)
+         VALUES (?, ?, ?, 'video/mp4', ?, ?, (SELECT words FROM assets WHERE id = ?))`,
+        [lower16(), key, presenterAssetName(job.name), size, job.audio_seconds, job.audio_asset_id],
       );
       const row = await get<{ id: string }>("SELECT id FROM assets WHERE key = ?", [key]);
       return row!.id;
@@ -1223,7 +1470,13 @@ function previewDoc(html: string): string {
   // needs, since it writes files into the project's assets/ dir). The preview
   // iframe has no such dir, so rewrite those references to the served R2 URL.
   const rewritten = html.replace(/(["'(])assets\//g, "$1/api/uploads/");
+  // The renderer embeds every Google Fonts family the composition names, by
+  // name; the preview loads the same ones, or it shows a system font instead.
+  const fonts = fontFamiliesIn(html)
+    .map((f) => `<link rel="stylesheet" href="${googleFontsHref(f).replace(/&/g, "&amp;")}" />`)
+    .join("\n");
   return `<!doctype html><html><head><meta charset="utf-8" />
+${fonts}
 <style>html,body{margin:0;padding:0;background:#000;overflow:hidden}</style>
 <style id="om-unfitted">body > [data-composition-id]{opacity:0}</style>
 </head><body>

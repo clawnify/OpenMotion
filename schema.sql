@@ -45,7 +45,12 @@ CREATE TABLE IF NOT EXISTS assets (
   -- measured_at says it was tried, so it is tried once.
   loudness REAL,
   peak_at REAL,
-  measured_at TEXT
+  measured_at TEXT,
+  -- What is said in it, word by word: JSON [{text, start, end}], seconds into
+  -- the file (shared/words.ts). Speech made here has them from the voice
+  -- provider; recordings get them from POST /api/assets/:id/transcribe. Null:
+  -- never transcribed; []: nobody speaks.
+  words TEXT
 );
 
 -- Render jobs: one row per render. The MP4 is stored in R2 and served from
@@ -97,5 +102,22 @@ CREATE TABLE IF NOT EXISTS presenter_jobs (
   consent_caller TEXT NOT NULL,
   consent_at TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- The brand: one row (id 1) or none. Colours are #rrggbb, fonts are Google
+-- Fonts family names, the logo is a media-library asset. Read by the agent
+-- before it writes a video (GET /api/brand), used by a new video's starter,
+-- and checked by the lint (src/shared/brand.ts).
+CREATE TABLE IF NOT EXISTS brand (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  background TEXT,
+  text TEXT,
+  accent TEXT,
+  secondary TEXT,
+  heading_font TEXT,
+  body_font TEXT,
+  logo_asset_id TEXT,
+  notes TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );

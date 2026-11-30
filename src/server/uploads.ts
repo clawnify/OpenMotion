@@ -4,12 +4,15 @@ export function initUploads(bucket: R2Bucket) {
   _bucket = bucket;
 }
 
+/** Store a file; resolves to its size in bytes as stored. A stream must have a
+ *  known length: a request body sent with a Content-Length, or a FixedLengthStream. */
 export async function putUpload(
   key: string,
   data: ArrayBuffer | Uint8Array | ReadableStream,
   contentType: string,
-): Promise<void> {
-  await _bucket.put(key, data, { httpMetadata: { contentType } });
+): Promise<number> {
+  const obj = await _bucket.put(key, data, { httpMetadata: { contentType } });
+  return obj?.size ?? 0;
 }
 
 export async function getUpload(
@@ -43,6 +46,12 @@ export async function getUploadBytes(key: string): Promise<ArrayBuffer | null> {
   const obj = await _bucket.get(key);
   if (!obj) return null;
   return obj.arrayBuffer();
+}
+
+/** The object as a Blob, to send on (one copy in memory, not two). */
+export async function getUploadBlob(key: string): Promise<Blob | null> {
+  const obj = await _bucket.get(key);
+  return obj ? obj.blob() : null;
 }
 
 export async function deleteUpload(key: string): Promise<void> {
