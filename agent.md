@@ -224,9 +224,28 @@ and a **presenter**, a photo of a person animated to speak a voice clip
   video) or `failed` (read `error`). Then use it as the `clip` of a screen
   demo's `pip` or `split` layout, or as a video clip of its own.
 
-**Consent.** Send `consent: true` only when the person in the photo is the
-user, or the user says that person agreed to be animated. Never for anyone
-else, a public figure included. The app records who confirmed it, and when.
+- **Lip sync (the person's own footage):** `POST /api/lipsync {
+  take_asset_ids, audio_asset_id, consent: true }` (optional `anchor_x` 0-1
+  for which part of a wide take stays in the vertical frame, `max_seconds`,
+  `name`). The takes are videos the user recorded of themselves talking (with
+  sound: the model refuses a silent video), used in the order given; the voice
+  is any MP3/WAV asset, usually from `/api/speech` in their cloned voice. The
+  app cuts the takes into one vertical track as long as the voice, then fal.ai
+  reshapes only the mouth, so the result is their real face and movement
+  saying the new words. **Prefer it to a presenter whenever the user has
+  takes**: it looks like them; a presenter invents the motion. Takes shorter in
+  total than the voice are refused before anything is spent (record a longer
+  take or split the script); it never loops or cuts the voice. It answers 202,
+  `status: "editing"`; check `GET /api/lipsync/{id}` after about a minute, then
+  every 30 seconds, through `syncing` to `completed` (`asset_id` is the clip)
+  or `failed` (`error`). A `warning` on a completed clip means its length is
+  off the voice's: watch it before using it. Needs Clawnify Services (it runs
+  on deployed apps).
+
+**Consent.** Send `consent: true` only when the person in the photo or the
+takes is the user, or the user says that person agreed to be animated or
+lip-synced. Never for anyone else, a public figure included. The app records
+who confirmed it, and when.
 
 **Cost: ask first.** fal.ai bills the user per second of video, rounded up:
 about $0.07 at 480p and $0.14 at 720p. Before `POST /api/presenters`, tell the
@@ -234,11 +253,13 @@ user what it will cost (the voice clip's `duration` from `GET /api/assets`,
 times that rate) and wait for a yes. Voice clips over `max_seconds` (60 unless
 raised, at most 300) are refused before anything is spent, with what they would
 cost: raise `max_seconds` only when the user has agreed to that length and
-price.
+price. Lip sync is about $0.10 a second (`estimated_cost_usd` on the job, plus
+the cut on Clawnify Services); ask the same way before `POST /api/lipsync`.
 
-**Say it is generated.** A presenter is an AI-generated likeness (its library
-name ends in "(AI presenter)"). Wherever the video is published, say so, for
-example a caption "AI-generated presenter" in the video or in the post.
+**Say it is generated.** A presenter or a lip-synced clip is an AI-generated
+likeness (library names end in "(AI presenter)" or "(AI generated)"). Wherever
+the video is published, say so, for example a caption "AI-generated" in the
+video or in the post, and switch on the platform's own AI label.
 
 **Not connected:** a 409 names the missing service. On Clawnify the user
 connects fal.ai or ElevenLabs under Integrations; self-hosted, the app reads
