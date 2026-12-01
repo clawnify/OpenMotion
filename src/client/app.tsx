@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  AppNav,
   openChat,
   reportLocation,
   useChatContext,
@@ -153,12 +154,24 @@ function useRouter() {
 
 export function App() {
   const { path, navigate } = useRouter();
-  // "/" → gallery; "/brand" → the brand; "/<id>" → composition editor.
+  // "/" → gallery; "/media" → the media library; "/brand" → the brand;
+  // "/<id>" → composition editor.
   const route = decodeURIComponent(path.replace(/^\/+|\/+$/g, ""));
-  const id = route === "brand" ? "" : route;
+  const id = route === "brand" || route === "media" ? "" : route;
+
+  // One navigation: the app's own sidebar opened directly, the dashboard's
+  // sidebar inside Clawnify. A video's editor sits under Videos.
+  const nav = [
+    { id: "videos", label: "Videos", href: "/", icon: "video", home: true },
+    { id: "media", label: "Media", href: "/media", icon: "image" },
+    { id: "brand", label: "Brand", href: "/brand", icon: "sparkles" },
+  ];
+  const active = route === "media" || route === "brand" ? route : "videos";
 
   return (
-    <div className="h-dvh flex flex-col text-foreground">
+    <div className="h-dvh flex flex-col md:flex-row text-foreground">
+      <AppNav title="OpenMotion" icon="video" groups={[{ items: nav }]} active={active} onNavigate={(item) => navigate(item.href!)} />
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col">
       {/* Brand row: the app icon is the identity object, and the accent hue
           lives here (plus count badges and the focus ring) and nowhere else. */}
       <header className="flex items-center gap-2 px-5 h-14 border-b border-border bg-surface shrink-0">
@@ -180,12 +193,28 @@ export function App() {
 
       {route === "brand" ? (
         <BrandPage />
+      ) : route === "media" ? (
+        <MediaPage />
       ) : id ? (
         <EditorRoute id={id} navigate={navigate} />
       ) : (
         <Gallery navigate={navigate} />
       )}
+      </div>
     </div>
+  );
+}
+
+/** The Media library on its own screen: upload a logo, a photo or a clip
+ *  before opening a video, then add it from the editor's Media panel. */
+function MediaPage() {
+  useChatContext({ label: "Media" });
+  return (
+    <main className="flex-1 min-h-0">
+      <div className="max-w-6xl mx-auto h-full">
+        <MediaSidebar changes={0} grid />
+      </div>
+    </main>
   );
 }
 
@@ -1605,7 +1634,7 @@ const fmtSeconds = (d: number) => (d >= 60 ? `${Math.floor(d / 60)}:${String(Mat
  * The Media library beside the preview, as in OpenVideo: click an item to put
  * it in the video at the playhead. Files dropped anywhere on it upload.
  */
-function MediaSidebar({ changes, onAdd }: { changes: number; onAdd: (a: Asset) => void }) {
+function MediaSidebar({ changes, onAdd, grid }: { changes: number; onAdd?: (a: Asset) => void; grid?: boolean }) {
   const [assets, setAssets] = useState<Asset[] | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -1665,6 +1694,7 @@ function MediaSidebar({ changes, onAdd }: { changes: number; onAdd: (a: Asset) =
   /** Added at its real length: one stored without it (an older upload) is
    *  measured now and the library keeps the answer, as OpenVideo heals them. */
   async function add(a: Asset) {
+    if (!onAdd) return;
     if (a.duration || !/^(video|audio)\//.test(a.content_type)) return onAdd(a);
     const seconds = await Promise.race([clipSeconds(a), new Promise<number>((done) => setTimeout(() => done(0), 5000))]);
     if (!seconds) return onAdd(a);
@@ -1679,7 +1709,7 @@ function MediaSidebar({ changes, onAdd }: { changes: number; onAdd: (a: Asset) =
     setTimeout(() => setCopied(null), 1200);
   }
 
-  const addable = (a: Asset) => mediaKind(a.content_type) !== null;
+  const addable = (a: Asset) => !!onAdd && mediaKind(a.content_type) !== null;
   // Row actions show on hover or keyboard focus, and always on touch screens.
   const reveal = "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100";
 
@@ -1733,20 +1763,24 @@ function MediaSidebar({ changes, onAdd }: { changes: number; onAdd: (a: Asset) =
           <EmptyState
             icon={<Film className="w-8 h-8" />}
             title="No media yet"
-            body="Upload or drop a logo, a photo, a clip or a sound, then click it to put it in the video at the playhead."
+            body={
+              onAdd
+                ? "Upload or drop a logo, a photo, a clip or a sound, then click it to put it in the video at the playhead."
+                : "Upload or drop a logo, a photo, a clip or a sound. Every video's editor lists it in its Media panel."
+            }
           />
         )}
-        <ul className="space-y-2">
+        <ul className={grid ? "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3" : "space-y-2"}>
           {assets?.map((a) => (
             <li key={a.id} className={`${card} group relative overflow-hidden`}>
               <button
                 onClick={() => add(a)}
                 disabled={!addable(a)}
-                aria-label={`Add ${a.name} to the video`}
-                title={addable(a) ? "Add to the video at the playhead" : "This kind of file can't go in a video"}
-                className="block w-full text-left disabled:cursor-not-allowed"
+                aria-label={onAdd ? `Add ${a.name} to the video` : a.name}
+                title={!onAdd ? a.name : addable(a) ? "Add to the video at the playhead" : "This kind of file can't go in a video"}
+                className={`block w-full text-left ${onAdd ? "disabled:cursor-not-allowed" : "cursor-default"}`}
               >
-                <div className="relative h-20 bg-surface-sunken grid place-items-center overflow-hidden">
+                <div className={`relative ${grid ? "aspect-video" : "h-20"} bg-surface-sunken grid place-items-center overflow-hidden`}>
                   {a.content_type.startsWith("image/") ? (
                     <img src={`/api/uploads/${a.key}`} alt="" className="w-full h-full object-cover" />
                   ) : a.content_type.startsWith("video/") ? (
