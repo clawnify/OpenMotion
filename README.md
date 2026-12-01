@@ -2,6 +2,8 @@
 
 [![Deploy with Clawnify](https://app.clawnify.com/deploy-button.svg)](https://app.clawnify.com/deploy?repo=clawnify/OpenMotion)
 
+Part of the [Clawnify v1 library](https://www.clawnify.com/v1/motion-graphics?utm_source=github&utm_medium=readme&utm_campaign=OpenMotion): working internal apps you add to your workspace and adapt to your business.
+
 Open-source **motion graphics as code**. A video is plain **HTML on a timeline**: write it yourself or have an AI agent write it, drop in your own media (logos, product demos), scrub the preview, and render to **MP4**. An open-source app template provided by [Clawnify.com](https://clawnify.com).
 
 Built on **[HyperFrames](https://github.com/heygen-com/hyperframes)** (HTML to MP4, Apache-2.0), so there is no proprietary format and no per-seat license.
