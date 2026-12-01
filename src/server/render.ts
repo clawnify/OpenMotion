@@ -78,7 +78,12 @@ function bytesToBase64(buf: ArrayBuffer): string {
  * Throws with the service's error detail when it refuses the job.
  */
 export async function startRender(io: RenderIO, args: RenderArgs, now = Date.now()): Promise<string> {
-  const referenced = args.assets.filter((a) => args.html.includes(`assets/${a.key}`));
+  // Upload and generated keys use URL-safe names, including nested render paths.
+  const paths = new Set(Array.from(args.html.matchAll(/assets\/([a-zA-Z0-9._/-]+)/g), (match) => match[1]));
+  const referenced = args.assets.filter((a) => paths.has(a.key));
+  if (referenced.length > 20) {
+    throw new Error(`This composition references ${referenced.length} files. An export supports up to 20.`);
+  }
 
   const small = referenced.filter((a) => !stageable(a.content_type));
   if (small.reduce((sum, a) => sum + a.size, 0) > MAX_INLINE_BYTES) {
@@ -90,31 +95,38 @@ export async function startRender(io: RenderIO, args: RenderArgs, now = Date.now
   const inline: VideoAsset[] = [];
   for (const a of small) {
     const bytes = await io.bytes(a.key);
-    if (bytes) inline.push({ path: a.key, dataBase64: bytesToBase64(bytes) });
+    if (!bytes) throw new Error(`Missing source file: ${a.key}. Upload it again and update the composition.`);
+    inline.push({ path: a.key, dataBase64: bytesToBase64(bytes) });
   }
 
   const media = referenced.filter((a) => stageable(a.content_type));
-  const staged = async (fresh: boolean): Promise<VideoAsset[]> => {
-    const out = await Promise.all(
-      media.map(async (a): Promise<VideoAsset | null> => {
-        const src = fresh ? null : stagedSrc(a, now);
-        if (src) return { path: a.key, src };
-        const file = await io.stage(a);
-        await io.remember(a.id, file);
-        return file ? { path: a.key, src: file.src } : null;
-      }),
-    );
-    return out.filter((a): a is VideoAsset => a !== null);
-  };
-
+  async function upload(a: RenderAsset): Promise<VideoAsset> {
+    const file = await io.stage(a);
+    await io.remember(a.id, file);
+    if (!file) throw new Error(`Missing source file: ${a.key}. Upload it again and update the composition.`);
+    return { path: a.key, src: file.src };
+  }
+  const cached = new Map<string, RenderAsset>();
+  const staged = await Promise.all(media.map(async (a) => {
+    const src = stagedSrc(a, now);
+    if (!src) return upload(a);
+    cached.set(a.key, a);
+    return { path: a.key, src };
+  }));
   const opts = { html: args.html, fps: args.fps as 24 | 30 | 60, format: "mp4" as const, filename: args.filename };
   try {
-    return await io.start({ ...opts, assets: [...(await staged(false)), ...inline] });
+    return await io.start({ ...opts, assets: [...staged, ...inline] });
   } catch (err) {
-    // A kept pointer the service no longer honours: the copy expired early, or
-    // the org's token changed (copies belong to the token). Stage again, once.
-    const stale = err instanceof ClawnifyServicesError && (err.code === "staged_file_missing" || err.code === "forbidden_source");
-    if (!stale) throw err;
-    return io.start({ ...opts, assets: [...(await staged(true)), ...inline] });
+    if (!(err instanceof ClawnifyServicesError) || !cached.size) throw err;
+    if (err.code !== "staged_file_missing" && err.code !== "forbidden_source") throw err;
+    const path = err.body?.path;
+    if (typeof path === "string" && !cached.has(path)) throw err;
+    // A missing object affects one path. A token change can invalidate all cached copies.
+    const refreshed = await Promise.all(staged.map((entry) => {
+      const a = cached.get(entry.path);
+      if (!a || (err.code === "staged_file_missing" && typeof path === "string" && path !== entry.path)) return entry;
+      return upload(a);
+    }));
+    return io.start({ ...opts, assets: [...refreshed, ...inline] });
   }
 }

@@ -19,7 +19,7 @@ function asset(over: Partial<RenderAsset> = {}): RenderAsset {
 }
 
 /** A fake world. `refuse` lists service error codes for the first start calls, in order. */
-function world(refuse: string[] = []) {
+function world(refuse: string[] = [], path?: string) {
   const calls: string[] = [];
   const started: VideoAsset[][] = [];
   let n = 0;
@@ -40,7 +40,7 @@ function world(refuse: string[] = []) {
     async start(opts) {
       started.push(opts.assets);
       const code = refuse.shift();
-      if (code) throw new ClawnifyServicesError(code, { status: 422, code });
+      if (code) throw new ClawnifyServicesError(code, { status: 422, code, body: { path } });
       return "job-1";
     },
   };
@@ -109,10 +109,35 @@ test("too much that cannot be staged fails before anything is read", async () =>
   assert.deepEqual(w.started, []);
 });
 
-test("an upload gone from storage is left out, and its pointer cleared", async () => {
+test("missing media and inline files name the absent source before submission", async () => {
+  for (const [key, content_type] of [["demo.mp4", "video/mp4"], ["logo.svg", "image/svg+xml"]]) {
+    const w = world();
+    w.io.stage = async () => null;
+    w.io.bytes = async () => null;
+    await assert.rejects(startRender(w.io, args([asset({ key, content_type, size: 10 })], [key]), NOW),
+      { message: `Missing source file: ${key}. Upload it again and update the composition.` });
+    assert.deepEqual(w.started, []);
+  }
+});
+
+test("20 distinct paths fit, including repeated uses and a legacy filename prefix", async () => {
+  const keys = Array.from({ length: 20 }, (_, i) => `renders/${i}.mp4`);
+  const assets = [...keys, "renders/1", "extra.svg"].map((key) => asset({ key, id: key }));
   const w = world();
-  w.io.stage = async () => null;
-  await startRender(w.io, args([asset()], ["demo.mp4"]), NOW);
-  assert.deepEqual(w.calls, ["remember a1 null"]);
-  assert.deepEqual(w.started[0], []);
+  await startRender(w.io, args(assets, [...keys, keys[0] + "?v=1"]), NOW);
+  assert.deepEqual(w.started[0].map((a) => a.path), keys);
+  const over = world();
+  await assert.rejects(startRender(over.io, args(assets, [...keys, "extra.svg"]), NOW), /21 files/);
+  assert.deepEqual(over.calls, []);
+  assert.deepEqual(over.started, []);
+});
+
+test("one missing cached file is uploaded once while the rest of the manifest is reused", async () => {
+  const keys = ["first.mp4", "second.mp4", "cold.mp4"];
+  const assets = keys.map((key, i) => asset({ key, id: key, service_key: i < 2 ? `stage/tok/${key}` : null,
+    service_key_expires_at: new Date(NOW + 7 * DAY).toISOString() }));
+  const w = world(["staged_file_missing"], keys[1]);
+  await startRender(w.io, args(assets, keys), NOW);
+  assert.deepEqual(w.calls.filter((c) => c.startsWith("stage ")), ["stage cold.mp4", "stage second.mp4"]);
+  assert.deepEqual(w.started[1], [w.started[0][0], { path: keys[1], src: "file:stage/tok/2.mp4" }, w.started[0][2]]);
 });
