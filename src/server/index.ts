@@ -18,7 +18,7 @@ import { lintComposition } from "./lint";
 import { EMPTY_BRAND, FONT_NAME, HEX, fontFamiliesIn, googleFontsHref, hasBrand, normalHex, type Brand } from "../shared/brand";
 import { z } from "zod";
 import { type ScreenDemoOptions, screenDemoHtml, screenDemoProblems, defaultSeconds, demoSpecOf, fitSeconds, minimumSeconds, replaceDemoSteps, withDemoSpec } from "../shared/screen-demo";
-import { capturePage, outlinePage, getVideoRender, ClawnifyServicesError, type CaptureStep, type CapturedPage } from "@clawnify/services";
+import { capturePage, outlinePage, getVideoRender, stageFile, ClawnifyServicesError, type CaptureStep, type CapturedPage } from "@clawnify/services";
 import { connect, type ConnectionsEnv, type CredentialBinding } from "@clawnify/connections";
 import { caller, user } from "@clawnify/app";
 import { audioDurationSeconds } from "./audio-duration";
@@ -34,8 +34,23 @@ import {
   soundEffect,
   speak,
   submitAurora,
+  submitLipsync,
   transcribe,
 } from "./providers";
+import {
+  DEFAULT_MAX_SECONDS as LIPSYNC_DEFAULT_MAX_SECONDS,
+  HARD_MAX_SECONDS as LIPSYNC_HARD_MAX_SECONDS,
+  OutputGone as LipsyncOutputGone,
+  baseEdl,
+  costUsd as lipsyncCostUsd,
+  lipsyncAssetName,
+  mp4Seconds,
+  planBase,
+  settle as settleLipsync,
+  type LipsyncJob,
+  type SettleIO as LipsyncIO,
+  type Take,
+} from "./lipsync";
 import {
   DEFAULT_MAX_SECONDS,
   HARD_MAX_SECONDS,
@@ -569,6 +584,8 @@ interface Asset {
   created_at: string;
   /** JSON word timings (shared/words.ts); null when the asset has none. */
   words?: string | null;
+  /** Media length in seconds, probed at upload; null when unknown. */
+  duration?: number | null;
 }
 
 /** One asset as the API shows it: its words as a list. */
@@ -1295,6 +1312,245 @@ app.get("/api/presenters/:id", async (c) => {
   const row = await get<PresenterJob>("SELECT * FROM presenter_jobs WHERE id = ?", [c.req.param("id")]);
   if (!row) return c.json({ error: "Not found" }, 404);
   return c.json(await lookPresenter(row, c.env));
+});
+
+// ── lip sync ─────────────────────────────────────────────────────────
+
+const lipsyncBody = z
+  .object({
+    /** The person's own recorded takes (media-library videos, with sound), used in this order. */
+    take_asset_ids: z.array(z.string().min(1)).min(1).max(10),
+    /** The new voice: a media-library MP3 or WAV, e.g. from POST /api/speech. */
+    audio_asset_id: z.string().min(1),
+    /** Which part of a wide take stays in the vertical frame: 0 left, 0.5 middle, 1 right. */
+    anchor_x: z.number().min(0).max(1).default(0.5),
+    /** Longest voice clip accepted, in seconds. Longer is refused before anything is spent. */
+    max_seconds: z.number().int().min(1).max(LIPSYNC_HARD_MAX_SECONDS).default(LIPSYNC_DEFAULT_MAX_SECONDS),
+    /** Confirms the person in the takes agreed to be lip-synced. Recorded with the job. */
+    consent: z.literal(true, { errorMap: () => ({ message: "must be true: the person in the takes agreed to be lip-synced" }) }),
+    name: z.string().min(1).max(200).optional(),
+  })
+  .strict();
+
+/** A staged copy is reused while it has this long left; the edit reads it within minutes. */
+const STAGE_REUSE_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * An asset's staged copy at Clawnify Services ("file:stage/..."), uploaded
+ * once and reused while it lasts (assets.service_key is the cache).
+ */
+async function stagedSrc(env: Bindings, asset: Asset): Promise<string> {
+  const row = await get<{ service_key: string | null; service_key_expires_at: string | null }>(
+    "SELECT service_key, service_key_expires_at FROM assets WHERE id = ?",
+    [asset.id],
+  );
+  if (row?.service_key && row.service_key_expires_at && Date.parse(row.service_key_expires_at) - Date.now() > STAGE_REUSE_MS) {
+    return `file:${row.service_key}`;
+  }
+  const file = await getUpload(asset.key);
+  if (!file) throw new Error(`${asset.name} is missing from storage`);
+  const staged = await stageFile(servicesEnv(env), file.data, { contentType: file.contentType, size: file.size });
+  await run("UPDATE assets SET service_key = ?, service_key_expires_at = ? WHERE id = ?", [
+    staged.key,
+    staged.expires_at,
+    asset.id,
+  ]);
+  return staged.src;
+}
+
+/** One call to Clawnify Services, for the routes the SDK has no function for. */
+async function services<T>(env: Bindings, path: string, body?: unknown): Promise<T> {
+  const base = (env.SERVICES_URL || "https://services.clawnify.com").replace(/\/+$/, "");
+  const res = await fetch(`${base}${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { Authorization: `Bearer ${env.CLAWNIFY_TOKEN}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const json = (await res.json().catch(() => ({}))) as T & { error?: string; detail?: string };
+  if (!res.ok) throw new ClawnifyServicesError(`${json.error ?? res.status}: ${json.detail ?? ""}`.trim(), { status: res.status });
+  return json;
+}
+
+// The person's own takes + a voice clip -> the takes saying the new words.
+// Answers 202 with the job; GET /api/lipsync/:id finishes it.
+app.post("/api/lipsync", async (c) => {
+  const parsed = lipsyncBody.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "Invalid lip sync request", problems: problems(parsed.error) }, 422);
+  const b = parsed.data;
+  if (!c.env.CLAWNIFY_TOKEN) {
+    return c.json({ error: "Lip sync needs Clawnify Services to cut the takes (missing CLAWNIFY_TOKEN). It runs on deployed apps." }, 503);
+  }
+
+  const takes: Asset[] = [];
+  for (const id of b.take_asset_ids) {
+    const a = await get<Asset>("SELECT * FROM assets WHERE id = ?", [id]);
+    if (!a) return c.json({ error: `take_asset_ids: no such asset ${id}` }, 404);
+    if (!a.content_type.startsWith("video/")) return c.json({ error: `${a.name} is not a video.` }, 422);
+    if (!(Number(a.duration) > 0)) {
+      return c.json({ error: `${a.name} has no known length. Upload it again from the editor, which measures it.` }, 422);
+    }
+    takes.push(a);
+  }
+  const audio = await get<Asset>("SELECT * FROM assets WHERE id = ?", [b.audio_asset_id]);
+  if (!audio) return c.json({ error: "audio_asset_id: no such asset" }, 404);
+  const audioBytes = await getUploadBytes(audio.key);
+  if (!audioBytes) return c.json({ error: "The voice clip is missing from storage." }, 404);
+  const seconds = audioDurationSeconds(new Uint8Array(audioBytes));
+  if (seconds === null) return c.json({ error: "The voice clip must be MP3 or WAV." }, 422);
+  if (seconds > b.max_seconds) {
+    return c.json(
+      {
+        error:
+          `The voice clip runs ${Math.round(seconds)} s, over max_seconds (${b.max_seconds}); ` +
+          `it would cost about $${lipsyncCostUsd(seconds).toFixed(2)} at fal.ai. Raise max_seconds if that is intended.`,
+        audio_seconds: seconds,
+      },
+      422,
+    );
+  }
+
+  // Everything that can refuse does so before anything is spent.
+  const plan = planBase(
+    takes.map((t) => ({ id: t.id, name: t.name, duration: Number(t.duration) })),
+    seconds,
+  );
+  if ("error" in plan) return c.json({ error: plan.error, audio_seconds: seconds }, 422);
+  const key = await providerKey(c.env, "falai");
+  if (!key) return c.json(notConnected(c.env, "falai"), 409);
+
+  let edit: { job_id: string };
+  let voiceSrc: string;
+  try {
+    const used = [...new Set(plan.pieces.map((p) => p.index))];
+    const srcs = new Map<number, string>();
+    for (const i of used) srcs.set(i, await stagedSrc(c.env, takes[i]));
+    voiceSrc = await stagedSrc(c.env, audio);
+    const staged: Take[] = takes.map((t, i) => ({ id: t.id, name: t.name, src: srcs.get(i) ?? "", duration: Number(t.duration) }));
+    edit = await services<{ job_id: string }>(c.env, "/video/edit", {
+      edl: baseEdl(staged, plan.pieces, b.anchor_x),
+      async: true,
+      expires_in: 3600,
+      filename: "lipsync-base.mp4",
+    });
+  } catch (err) {
+    if (err instanceof ClawnifyServicesError) return c.json({ error: `Clawnify Services: ${err.message}` }, 502);
+    throw err;
+  }
+
+  const id = crypto.randomUUID();
+  const who = user(c);
+  await run(
+    `INSERT INTO lipsync_jobs (id, name, take_asset_ids, audio_asset_id, audio_seconds, estimated_cost_usd,
+       voice_src, edit_job_id, consent_by, consent_caller, consent_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
+    [
+      id,
+      b.name ?? audio.name.replace(/\.[^.]+$/, ""),
+      JSON.stringify(plan.pieces.map((p) => takes[p.index].id)),
+      audio.id,
+      seconds,
+      lipsyncCostUsd(seconds),
+      voiceSrc,
+      edit.job_id,
+      who?.email ?? null,
+      caller(c),
+    ],
+  );
+  return c.json(await get<LipsyncJob>("SELECT * FROM lipsync_jobs WHERE id = ?", [id]), 202);
+});
+
+/** Up to this many bytes from each end of a finished clip are read for its length. */
+const MP4_PROBE_BYTES = 1024 * 1024;
+
+function lipsyncIO(env: Bindings, falKey: string): LipsyncIO {
+  return {
+    async edit(job) {
+      const r = await services<{ status: string; url?: string; detail?: string; error?: string }>(
+        env,
+        `/video/edit/${encodeURIComponent(job.edit_job_id)}`,
+      );
+      if (r.status === "done" && r.url) return { state: "done", url: r.url };
+      if (r.status === "failed") return { state: "failed", error: (r.detail ?? r.error ?? "unknown").slice(-500) };
+      return { state: "running" };
+    },
+    async voiceUrl(job) {
+      return (await services<{ url: string }>(env, "/files/presign", { src: job.voice_src, expires_in: 3600 })).url;
+    },
+    submit: (videoUrl, audioUrl) => submitLipsync(falKey, { videoUrl, audioUrl }),
+    status: (job) => falStatus(falKey, job.fal_status_url!),
+    result: (job) => falResult(falKey, job.fal_response_url!),
+    async keep(url, key) {
+      const res = await fetch(url);
+      if (!res.ok && !isTransient(res.status)) throw new LipsyncOutputGone(`fal.ai answered ${res.status} for the video`);
+      if (!res.ok || !res.body) throw new Error(`could not fetch the finished video from fal.ai (${res.status})`);
+      const length = Number(res.headers.get("content-length"));
+      const size = length > 0 ? await putUpload(key, res.body, "video/mp4") : await putUpload(key, await res.arrayBuffer(), "video/mp4");
+      const head = await getUploadRange(key, 0, Math.min(size, MP4_PROBE_BYTES));
+      const tail = size > MP4_PROBE_BYTES ? await getUploadRange(key, size - MP4_PROBE_BYTES, MP4_PROBE_BYTES) : null;
+      const bytes = async (r: typeof head) => (r ? new Uint8Array(await new Response(r.data).arrayBuffer()) : new Uint8Array());
+      return { size, seconds: mp4Seconds(await bytes(head), await bytes(tail)) };
+    },
+    discard: (job) => deleteFalOutput(falKey, job.fal_request_id!),
+    async asset(key, size, job) {
+      // The clip speaks the voice from its first frame, so the voice's word
+      // timings are the clip's (captions).
+      await run(
+        `INSERT OR IGNORE INTO assets (id, key, name, content_type, size, duration, words)
+         VALUES (?, ?, ?, 'video/mp4', ?, ?, (SELECT words FROM assets WHERE id = ?))`,
+        [lower16(), key, lipsyncAssetName(job.name), size, job.audio_seconds, job.audio_asset_id],
+      );
+      const row = await get<{ id: string }>("SELECT id FROM assets WHERE key = ?", [key]);
+      return row!.id;
+    },
+    async update(id, patch) {
+      const cols = Object.keys(patch);
+      await run(
+        `UPDATE lipsync_jobs SET ${cols.map((k) => `${k} = ?`).join(", ")}, updated_at = datetime('now') WHERE id = ?`,
+        [...cols.map((k) => patch[k as keyof typeof patch] ?? null), id],
+      );
+    },
+  };
+}
+
+/** A lip sync brought up to date, as stored. Without a fal.ai key it is shown as it was. */
+async function lookLipsync(row: LipsyncJob, env: Bindings) {
+  if (row.status === "completed" || row.status === "failed") return row;
+  const key = await providerKey(env, "falai");
+  if (!key || !env.CLAWNIFY_TOKEN) return row;
+  let out;
+  try {
+    out = await settleLipsync(row, lipsyncIO(env, key));
+  } catch (err) {
+    // A step failed this time (submitting to fal, copying the result). The
+    // job keeps its status and the next look tries again.
+    console.error(err);
+    return row;
+  }
+  if (out.status === row.status && out.status !== "syncing") return out;
+  const stored = await get<LipsyncJob>("SELECT * FROM lipsync_jobs WHERE id = ?", [row.id]);
+  return stored ? { ...stored, ...("phase" in out ? { phase: out.phase } : {}) } : out;
+}
+
+// Newest first. ?before=<id of the last job on the page> pages back.
+app.get("/api/lipsync", async (c) => {
+  const limit = Math.min(Math.max(Number(c.req.query("limit")) || 20, 1), 100);
+  const before = c.req.query("before");
+  const after = before
+    ? await get<{ created_at: string; id: string }>("SELECT created_at, id FROM lipsync_jobs WHERE id = ?", [before])
+    : null;
+  if (before && !after) return c.json({ error: "before: no such lip sync" }, 404);
+  const rows = await query<LipsyncJob>(
+    `SELECT * FROM lipsync_jobs ${after ? "WHERE created_at < ? OR (created_at = ? AND id < ?)" : ""}
+     ORDER BY created_at DESC, id DESC LIMIT ?`,
+    after ? [after.created_at, after.created_at, after.id, limit] : [limit],
+  );
+  return c.json(await Promise.all(rows.map((r) => lookLipsync(r, c.env))));
+});
+
+app.get("/api/lipsync/:id", async (c) => {
+  const row = await get<LipsyncJob>("SELECT * FROM lipsync_jobs WHERE id = ?", [c.req.param("id")]);
+  if (!row) return c.json({ error: "Not found" }, 404);
+  return c.json(await lookLipsync(row, c.env));
 });
 
 function problems(error: z.ZodError): string[] {

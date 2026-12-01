@@ -105,6 +105,34 @@ CREATE TABLE IF NOT EXISTS presenter_jobs (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Lip sync: the person's own takes cut to the voice's length (Clawnify
+-- Services /video/edit), then the mouth reshaped to the voice at fal.ai.
+-- status: editing -> syncing -> completed | failed. See src/server/lipsync.ts.
+CREATE TABLE IF NOT EXISTS lipsync_jobs (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'editing',
+  take_asset_ids TEXT NOT NULL,
+  audio_asset_id TEXT NOT NULL,
+  audio_seconds REAL NOT NULL,
+  estimated_cost_usd REAL NOT NULL,
+  voice_src TEXT NOT NULL,
+  edit_job_id TEXT NOT NULL,
+  fal_request_id TEXT,
+  fal_status_url TEXT,
+  fal_response_url TEXT,
+  asset_id TEXT,
+  error TEXT,
+  warning TEXT,
+  -- The consent record, as for presenters: the person in the takes agreed to
+  -- be lip-synced. Who (an email when a person asked), how, when.
+  consent_by TEXT,
+  consent_caller TEXT NOT NULL,
+  consent_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- The brand: one row (id 1) or none. Colours are #rrggbb, fonts are Google
 -- Fonts family names, the logo is a media-library asset. Read by the agent
 -- before it writes a video (GET /api/brand), used by a new video's starter,
