@@ -38,11 +38,32 @@ const ms = (n: number) => Math.round(n * 1000) / 1000;
  */
 const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 
-/** Characters with times -> words with times. Punctuation stays on its word, as it is read. */
-export function wordsFromAlignment(a: CharacterAlignment | null | undefined): Word[] {
+/**
+ * Characters with times -> words with times. Punctuation stays on its word, as it is read.
+ *
+ * With `dropTags`, a bracketed run such as `[laughs]` or `[Quiet, measured narration]` is
+ * not a word. Eleven v3 and v4 read those as directions (audio tags), not as text, but the
+ * alignment still times them, so a caption would print them. Their time is left as a gap
+ * between the words around them, which also breaks the caption line there. An `[` with no
+ * `]` after it is kept as written. Punctuation right after a tag ("[laughs].") goes onto the
+ * word before it.
+ */
+export function wordsFromAlignment(a: CharacterAlignment | null | undefined, opts: { dropTags?: boolean } = {}): Word[] {
   if (!a) return [];
   const n = Math.min(a.characters.length, a.character_start_times_seconds.length, a.character_end_times_seconds.length);
   const words: Word[] = [];
+  const inTag = new Array<boolean>(n).fill(false);
+  if (opts.dropTags) {
+    for (let i = 0; i < n; i++) {
+      if (a.characters[i] !== "[") continue;
+      let j = i + 1;
+      while (j < n && a.characters[j] !== "]") j++;
+      if (j === n) break;
+      inTag.fill(true, i, j + 1);
+      i = j;
+    }
+  }
+  let afterTag = false;
   // A run of non-space characters, as indexes into the alignment.
   let run: number[] = [];
   const word = (from: number, to: number) => {
@@ -55,7 +76,9 @@ export function wordsFromAlignment(a: CharacterAlignment | null | undefined): Wo
   const flush = () => {
     if (!run.length) return;
     const text = run.map((i) => a.characters[i]).join("");
-    if (!UNSPACED.test(text)) {
+    if (afterTag && words.length && !/[\p{L}\p{N}]/u.test(text)) {
+      words[words.length - 1].text += text;
+    } else if (!UNSPACED.test(text)) {
       word(0, run.length);
     } else {
       // Where each segment of the run starts, as a position in `run`.
@@ -78,8 +101,15 @@ export function wordsFromAlignment(a: CharacterAlignment | null | undefined): Wo
     run = [];
   };
   for (let i = 0; i < n; i++) {
-    if (/^\s*$/.test(a.characters[i])) flush();
-    else run.push(i);
+    if (inTag[i]) {
+      flush();
+      afterTag = true;
+    } else if (/^\s*$/.test(a.characters[i])) {
+      flush();
+      afterTag = false;
+    } else {
+      run.push(i);
+    }
   }
   flush();
   return words;

@@ -116,7 +116,9 @@ export async function speak(apiKey: string, req: SpeechRequest): Promise<{ audio
   if (!res.ok) throw await failure("elevenlabs", res);
   const body = (await res.json()) as { audio_base64?: string; alignment?: CharacterAlignment | null };
   if (!body.audio_base64) throw new ProviderError("elevenlabs", res.status, "no audio in the answer");
-  return { audio: fromBase64(body.audio_base64), words: wordsFromAlignment(body.alignment) };
+  // v3 and v4 take bracketed audio tags; older models read brackets as text.
+  const dropTags = /^eleven_v[34](_|$)/.test(req.modelId ?? "");
+  return { audio: fromBase64(body.audio_base64), words: wordsFromAlignment(body.alignment, { dropTags }) };
 }
 
 function fromBase64(b64: string): Uint8Array {
