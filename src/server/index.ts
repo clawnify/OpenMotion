@@ -883,9 +883,14 @@ app.post("/api/renders", async (c) => {
     });
     await run("UPDATE render_jobs SET service_job_id = ? WHERE id = ?", [serviceJobId, jobId]);
   } catch (err) {
+    const missingPath = err instanceof ClawnifyServicesError && err.code === "staged_file_missing"
+      ? err.body?.path : undefined;
+    const message = typeof missingPath === "string" && missingPath
+      ? `The render service is missing its copy of ${missingPath}. Try exporting again.`
+      : String(err instanceof Error ? err.message : err);
     await run(
       "UPDATE render_jobs SET status = 'failed', error = ?, updated_at = datetime('now') WHERE id = ?",
-      [String(err instanceof Error ? err.message : err).slice(0, 1000), jobId],
+      [message.slice(0, 1000), jobId],
     );
   }
 
