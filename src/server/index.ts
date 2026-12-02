@@ -1655,15 +1655,24 @@ function previewDoc(html: string): string {
         var media = el.tagName === 'VIDEO' || el.tagName === 'AUDIO';
         if (media) { try { if (el.tagName === 'VIDEO') el.muted = true; el.pause(); } catch (e) {} }
         return { el: el, media: media, start: parseFloat(el.getAttribute('data-start')) || 0,
-                 duration: parseFloat(el.getAttribute('data-duration')) };
+                 offset: media ? sourceOffset(el) : 0, duration: parseFloat(el.getAttribute('data-duration')) };
       });
       parent.postMessage({ source: 'hf-preview', type: 'meta', duration: duration }, '*');
       last = performance.now();
       requestAnimationFrame(tick);
     });
+    // HyperFrames accepts both attributes. A valid playback-start takes
+    // precedence, including an explicit zero.
+    function sourceOffset(el) {
+      for (var name of ['data-playback-start', 'data-media-start']) {
+        var raw = el.getAttribute(name);
+        if (raw != null && raw.trim() !== '' && isFinite(Number(raw)) && Number(raw) >= 0) return Number(raw);
+      }
+      return 0;
+    }
     // One media clip against the playhead: \`at\` is where in the clip it
     // should be. Playing, drift is tolerated (0.75 s video, 0.25 s audio) and
-    // only a jump re-seeks; paused, it follows within 0.05 s. Past the clip's
+    // only a jump re-seeks; paused, it follows the source position. Past the clip's
     // end it holds the last frame, as the render does.
     function syncMedia(el, live, at, natural) {
       try {
@@ -1673,7 +1682,7 @@ function previewDoc(html: string): string {
           if (!el.seeking && Math.abs(el.currentTime - (natural - 0.001)) > 0.05) el.currentTime = natural - 0.001;
           return;
         }
-        var drift = playing ? (el.tagName === 'AUDIO' ? 0.25 : 0.75) : 0.05;
+        var drift = playing && !el.paused ? (el.tagName === 'AUDIO' ? 0.25 : 0.75) : 0.001;
         if (!el.seeking && Math.abs(el.currentTime - at) > drift) el.currentTime = at;
         if (playing && el.paused) { var started = el.play(); if (started && started.catch) started.catch(function () {}); }
         if (!playing && !el.paused) el.pause();
@@ -1691,10 +1700,10 @@ function previewDoc(html: string): string {
         // No data-duration: a media clip runs its own length, anything else
         // stays to the end.
         var natural = c.media && isFinite(c.el.duration) ? c.el.duration : Infinity;
-        var span = isFinite(c.duration) ? c.duration : natural;
+        var span = isFinite(c.duration) ? c.duration : Math.max(0, natural - c.offset);
         var live = t >= c.start && t < c.start + span;
         if (live !== c.live) { c.live = live; c.el.style.visibility = live ? '' : 'hidden'; }
-        if (c.media) syncMedia(c.el, live && isFinite(natural), t - c.start, natural);
+        if (c.media) syncMedia(c.el, live && isFinite(natural), c.offset + (t - c.start), natural);
       });
       parent.postMessage({ source: 'hf-preview', type: 'time', t: playhead, duration: duration }, '*');
     }`;

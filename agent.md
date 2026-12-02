@@ -404,7 +404,12 @@ format the app cannot read (only MP3 at 32, 44.1 or 48 kHz, and WAV, are).
   its hit lands on the moment and not its file start: a click with `peak_at`
   0.31 for a cursor landing at 4.40 s starts at 4.09. It varies from file to
   file (generated clicks have hit at 0, 0.10 and 0.31 s), so use each file's
-  own number, never a guess.
+  own number, never a guess. For a cue earlier than the sound's peak, start
+  the clip at zero and trim its lead-in with `data-media-start`. For example,
+  to land a sound with `peak_at=1.27` on a word at 0.10 s, use
+  `data-start="0" data-media-start="1.17"`. Set `data-duration` to the part
+  of the sound you want to keep after the trim. For music with several hits,
+  pick the attack for that cut from the track's waveform.
 
 Keep effects sparse: one per transition or tap, not on every element.
 
