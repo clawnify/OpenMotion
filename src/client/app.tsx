@@ -174,7 +174,7 @@ export function App() {
       <div className="flex-1 min-w-0 min-h-0 flex flex-col">
       {/* Brand row: the app icon is the identity object, and the accent hue
           lives here (plus count badges and the focus ring) and nowhere else. */}
-      <header className="flex items-center gap-2 px-5 h-14 border-b border-border bg-surface shrink-0">
+      <header className="flex items-center gap-2 px-5 h-10 border-b border-border bg-surface shrink-0">
         {route && (
           <button onClick={() => navigate("/")} className={`${btnGhost} -ml-2`}>
             <ArrowLeft className="w-4 h-4" /> Videos
@@ -183,7 +183,7 @@ export function App() {
         <span className="grid place-items-center w-7 h-7 rounded-sm bg-accent text-on-accent shrink-0">
           <Film className="w-4 h-4" />
         </span>
-        <span className="text-heading-3">OpenMotion</span>
+        <span className="text-sm font-semibold">OpenMotion</span>
         <span className="text-fine text-faint hidden sm:inline">motion graphics as code</span>
         {/* The editor portals its actions (issues, Ask AI, export) in here, so
             they ride the top bar while their state stays in the editor. Empty
