@@ -1262,6 +1262,15 @@ function textOf(el: Element): string {
     .trim();
 }
 
+/** What textOf reads back from a clip once applyClipPatch has written `text` into it. */
+function readsAs(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .join("\n")
+    .trim();
+}
+
 /** Parse HyperFrames `.clip` elements out of the composition HTML into tracks. */
 function parseClips(html: string): { clips: Clip[]; tracks: number } {
   let clips: Clip[] = [];
@@ -1462,6 +1471,12 @@ function Inspector({
 }) {
   const typeLabel = clip.type[0].toUpperCase() + clip.type.slice(1);
   const num = (v: string) => (v === "" ? 0 : parseFloat(v) || 0);
+  // The text box shows what was typed. The clip's text is read back from the
+  // HTML, trimmed, so showing that would drop a new line or a space the moment
+  // it is typed. A change made elsewhere (undo, the AI) reads differently, and
+  // replaces what was typed.
+  const [typed, setTyped] = useState(clip.text);
+  const text = readsAs(typed) === clip.text ? typed : clip.text;
 
   return (
     <div className="overflow-hidden">
@@ -1496,9 +1511,12 @@ function Inspector({
               ) : (
                 <textarea
                   className={`${inputCls} resize-none`}
-                  rows={Math.min(4, Math.max(1, clip.text.split("\n").length))}
-                  value={clip.text}
-                  onChange={(e) => onChange({ text: e.target.value })}
+                  rows={Math.min(4, Math.max(1, text.split("\n").length))}
+                  value={text}
+                  onChange={(e) => {
+                    setTyped(e.target.value);
+                    onChange({ text: e.target.value });
+                  }}
                 />
               )}
             </Field>
