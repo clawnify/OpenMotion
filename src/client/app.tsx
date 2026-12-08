@@ -1466,13 +1466,13 @@ function Inspector({
   return (
     <div className="overflow-hidden">
       {/* header zone */}
-      <div className="flex items-center gap-2.5 px-4 h-12 border-b border-border">
+      <div className="flex items-center gap-2.5 px-4 h-10 border-b border-border">
         {/* Category bar: the cheapest visible classification there is, and it
             never competes with the text. */}
         <span className={`w-0.5 h-6 rounded-full shrink-0 ${CLIP_BAR[clip.type]}`} />
         <span className="text-muted">{clipIcon(clip.type)}</span>
         <div className="min-w-0">
-          <div className="text-heading-3 truncate">{typeLabel}</div>
+          <div className="text-sm font-semibold truncate">{typeLabel}</div>
         </div>
         <span className={`ml-auto shrink-0 tabular-nums ${chip}`}>Track {clip.track + 1}</span>
         <button onClick={onClose} className={btnIcon} aria-label="Close inspector">
