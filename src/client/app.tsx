@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import {
   AppNav,
   openChat,
+  openInDashboard,
   reportLocation,
   useChatContext,
   useHasChat,
@@ -10,6 +11,8 @@ import {
   useHostNavigate,
 } from "@clawnify/app/client";
 import { starterHtml } from "./starter";
+import { EXPORT_FORMATS, type ExportFormat } from "../shared/export-format";
+import { returnPath, type GraphicOrigin } from "../shared/graphic";
 import { FORMATS, formatOf, frameOf, ratioLabel, withFrame } from "../shared/format";
 import { applyLayout, motionStart, type DemoLayout } from "../shared/screen-demo";
 import { mediaHtml, mediaId, mediaKind, placeMedia } from "../shared/media";
@@ -39,6 +42,7 @@ import {
   Sparkles,
   Download,
   Palette,
+  CornerDownLeft,
 } from "lucide-react";
 import {
   Command,
@@ -71,6 +75,10 @@ interface Composition {
   updated_at: string;
   /** What HyperFrames' linter says, on a single composition only (server/lint.ts). */
   lint?: Lint | null;
+  /** A graphic made for another app: where "Use in edit" sends it (shared/graphic.ts). */
+  origin?: GraphicOrigin | null;
+  /** The frame shown behind a graphic in the preview. */
+  guide_url?: string | null;
 }
 
 interface Asset {
@@ -91,6 +99,8 @@ interface RenderJob {
   error: string | null;
   /** The media-library asset this render produced. */
   asset_id: string | null;
+  /** mp4, or webm / mov with alpha. */
+  format?: ExportFormat;
   created_at: string;
   /** While rendering: waiting behind the org's other renders, or running. */
   phase?: "queued" | "running";
@@ -963,6 +973,12 @@ function Editor({
     }
   }
 
+  /** Save before an export only when something on screen is not saved yet. */
+  async function saveIfChanged() {
+    const s0 = saved.current;
+    if (html !== s0.html || name !== s0.name || fps !== s0.fps) await save();
+  }
+
   async function remove() {
     await api.send("DELETE", `/api/compositions/${comp.id}`);
     navigate("/");
@@ -988,7 +1004,14 @@ function Editor({
                 <Sparkles className="w-4 h-4" /> Ask AI
               </button>
             )}
-            <ExportMenu comp={{ ...comp, name }} changes={changes} onDone={() => setChanges((n) => n + 1)} />
+            {comp.origin && <UseInEdit comp={comp} origin={comp.origin} beforeExport={saveIfChanged} />}
+            <ExportMenu
+              comp={{ ...comp, name }}
+              changes={changes}
+              beforeExport={saveIfChanged}
+              primary={!comp.origin}
+              onDone={() => setChanges((n) => n + 1)}
+            />
           </>,
           topbarSlot,
         )}
@@ -2289,7 +2312,21 @@ function LintMenu({ lint, onFix }: { lint: Lint | null; onFix?: (lint: Lint) => 
  * tab or a reload loses nothing: reopening the video picks the export up again.
  * Only an export started in this tab downloads by itself when it is done.
  */
-function ExportMenu({ comp, changes, onDone }: { comp: Composition; changes: number; onDone: () => void }) {
+function ExportMenu({
+  comp,
+  changes,
+  beforeExport,
+  primary,
+  onDone,
+}: {
+  comp: Composition;
+  changes: number;
+  /** Saves what is on screen, so the export is of it. */
+  beforeExport: () => Promise<void>;
+  /** The top bar's main action, unless "Use in edit" is. */
+  primary: boolean;
+  onDone: () => void;
+}) {
   const [open, setOpen] = useState(false);
   // null = not loaded yet: never claim "no exports" before we know.
   const [jobs, setJobs] = useState<RenderJob[] | null>(null);
@@ -2339,17 +2376,18 @@ function ExportMenu({ comp, changes, onDone }: { comp: Composition; changes: num
     if (!job.output_url) return;
     const a = document.createElement("a");
     a.href = job.output_url;
-    a.download = `${comp.name || "video"}.mp4`;
+    a.download = `${comp.name || "video"}.${EXPORT_FORMATS[job.format ?? "mp4"].ext}`;
     document.body.appendChild(a);
     a.click();
     a.remove();
   }
 
-  async function exportMp4() {
+  async function startExport(format: ExportFormat) {
     setOpen(false);
     setErr("");
     try {
-      const job = await api.send<RenderJob>("POST", "/api/renders", { composition_id: comp.id });
+      await beforeExport();
+      const job = await api.send<RenderJob>("POST", "/api/renders", { composition_id: comp.id, format });
       if (job.status === "failed") setErr(job.error || "The export failed.");
       else startedHere.current = job.id;
       setNow(Date.now());
@@ -2377,7 +2415,7 @@ function ExportMenu({ comp, changes, onDone }: { comp: Composition; changes: num
       )}
       <Popover open={open} onOpenChange={(o) => !pending && setOpen(o)}>
         <PopoverTrigger asChild>
-          <button disabled={!!pending} className={btnPrimary}>
+          <button disabled={!!pending} className={primary ? btnPrimary : btnSecondary}>
             {pending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
             {pending
               ? `${pending.phase === "queued" ? "Waiting for other exports" : "Exporting"}… ${elapsed}s`
@@ -2386,13 +2424,15 @@ function ExportMenu({ comp, changes, onDone }: { comp: Composition; changes: num
         </PopoverTrigger>
         <PopoverContent align="end">
           <Command label="Export">
-            <CommandItem value="export-mp4" onSelect={exportMp4}>
-              <Film className="w-4 h-4 shrink-0 text-muted" />
-              <span className="flex-1 min-w-0">
-                <span className="block truncate">Export MP4</span>
-                <span className="block truncate text-fine text-faint">Downloads when it is ready</span>
-              </span>
-            </CommandItem>
+            {(Object.keys(EXPORT_FORMATS) as ExportFormat[]).map((f) => (
+              <CommandItem key={f} value={`export-${f}`} onSelect={() => startExport(f)}>
+                <Film className="w-4 h-4 shrink-0 text-muted" />
+                <span className="flex-1 min-w-0">
+                  <span className="block truncate">Export {EXPORT_FORMATS[f].label}</span>
+                  <span className="block truncate text-fine text-faint">{EXPORT_FORMATS[f].hint}</span>
+                </span>
+              </CommandItem>
+            ))}
             {jobs === null ? (
               <div className="px-2 py-2">
                 <div className="h-3 w-2/3 rounded-full bg-surface-sunken animate-pulse" />
@@ -2404,6 +2444,9 @@ function ExportMenu({ comp, changes, onDone }: { comp: Composition; changes: num
                     <CommandItem key={j.id} value={`export-${j.id}`} onSelect={() => download(j)}>
                       <Download className="w-4 h-4 shrink-0 text-muted" />
                       <span className="flex-1 truncate tabular-nums">{fmtExportDate(j.created_at)}</span>
+                      {j.format && j.format !== "mp4" && (
+                        <span className="text-fine text-faint">{EXPORT_FORMATS[j.format].ext.toUpperCase()}</span>
+                      )}
                       <span className="text-fine text-faint">Download</span>
                     </CommandItem>
                   ))}
@@ -2413,6 +2456,82 @@ function ExportMenu({ comp, changes, onDone }: { comp: Composition; changes: num
           </Command>
         </PopoverContent>
       </Popover>
+    </>
+  );
+}
+
+/**
+ * "Use in edit": a graphic made for another app (OpenVideo's "Add motion
+ * graphic") renders to a transparent WebM, and the app it came from opens on
+ * the page it asked from, with the export to take. That app pulls the file
+ * through the platform's app proxy and puts it on the layer it linked.
+ *
+ * Opening the other app answers a click, so the dashboard honours it while
+ * this frame still has the focus when the render lands. If it does not (the
+ * person clicked elsewhere meanwhile), the button stays to open it by hand.
+ */
+function UseInEdit({
+  comp,
+  origin,
+  beforeExport,
+}: {
+  comp: Composition;
+  origin: GraphicOrigin;
+  beforeExport: () => Promise<void>;
+}) {
+  const [job, setJob] = useState<RenderJob | null>(null);
+  const [err, setErr] = useState("");
+  const where = origin.label || "the editor";
+
+  function sendBack(j: RenderJob) {
+    openInDashboard({ kind: "app", slug: origin.app, path: returnPath(origin, comp.id, j.id) });
+  }
+
+  useEffect(() => {
+    if (job?.status !== "rendering") return;
+    const id = job.id;
+    const poll = setInterval(async () => {
+      const j = await api.get<RenderJob>(`/api/renders/${id}`).catch(() => null);
+      if (!j || j.status === "rendering") return;
+      setJob(j);
+      if (j.status === "failed") setErr(j.error || "The render failed.");
+      if (j.status === "completed") sendBack(j);
+    }, 3000);
+    return () => clearInterval(poll);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job?.id, job?.status]);
+
+  async function start() {
+    if (job?.status === "completed") return sendBack(job);
+    setErr("");
+    try {
+      await beforeExport();
+      const j = await api.send<RenderJob>("POST", "/api/renders", { composition_id: comp.id, format: "webm" });
+      setJob(j);
+      if (j.status === "failed") setErr(j.error || "The render failed.");
+    } catch (e) {
+      setErr(String((e as Error).message || e));
+    }
+  }
+
+  const rendering = job?.status === "rendering";
+  return (
+    <>
+      {err && (
+        <div role="alert" className="fixed bottom-4 right-4 z-50 flex max-w-md items-start gap-2 rounded-sm bg-danger-tint px-3 py-2 text-body-sm text-danger shadow-float">
+          <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+          <span className="flex-1 min-w-0 [overflow-wrap:anywhere]">
+            Could not make the graphic for {where}: {err.length > 300 ? `${err.slice(0, 300)}…` : err}
+          </span>
+          <button onClick={() => setErr("")} className={btnIcon} aria-label="Dismiss">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+      <button onClick={start} disabled={rendering} className={btnPrimary} title={`Render a transparent graphic and put it in ${where}`}>
+        {rendering ? <Loader2 className="w-4 h-4 animate-spin" /> : <CornerDownLeft className="w-4 h-4" />}
+        {rendering ? "Rendering…" : job?.status === "completed" ? `Open ${where}` : "Use in edit"}
+      </button>
     </>
   );
 }

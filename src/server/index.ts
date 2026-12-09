@@ -12,6 +12,8 @@ import {
 } from "./uploads";
 import { startRender } from "./render";
 import { settle, type RenderJob, type SettleIO } from "./exports";
+import { EXPORT_FORMATS, exportFormatOf } from "../shared/export-format";
+import { graphicOriginOf, graphicStarterHtml, storedOrigin } from "../shared/graphic";
 import { compositionLength, withLength } from "../shared/length";
 import { type Word, groupWords, parseWords } from "../shared/words";
 import { lintComposition } from "./lint";
@@ -105,18 +107,32 @@ interface Composition {
   fps: number;
   created_at: string;
   updated_at: string;
+  /** R2 key of the frame shown behind a graphic in the preview (shared/graphic.ts). */
+  guide_key: string | null;
+  /** JSON {app, path, label}: where a graphic goes back to. */
+  origin: string | null;
+}
+
+/** A composition as the API answers it: its origin read, its guide as a URL. */
+function compOut(row: Composition) {
+  const { guide_key, origin, ...rest } = row;
+  return {
+    ...rest,
+    origin: storedOrigin(origin),
+    guide_url: guide_key ? `/api/uploads/${encodeURIComponent(guide_key)}` : null,
+  };
 }
 
 app.get("/api/compositions", async (c) => {
   const rows = await query<Composition>("SELECT * FROM compositions ORDER BY updated_at DESC");
-  return c.json(rows);
+  return c.json(rows.map(compOut));
 });
 
 // One composition, with what HyperFrames' linter says about it (see lint.ts).
 // The writes answer the same way, so whoever wrote it, the agent or the
 // editor, learns in the same response what will render wrong.
 async function withLint(row: Composition) {
-  return { ...row, lint: await lintComposition(row.html, await loadBrand()) };
+  return { ...compOut(row), lint: await lintComposition(row.html, await loadBrand()) };
 }
 
 app.get("/api/compositions/:id", async (c) => {
@@ -125,13 +141,65 @@ app.get("/api/compositions/:id", async (c) => {
   return c.json(await withLint(row));
 });
 
+// The frame of the shot a graphic goes over, sent inline. Shown behind the
+// canvas in the preview only (shared/graphic.ts).
+const GUIDE = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
+const GUIDE_MAX_BYTES = 6 * 1024 * 1024;
+const GUIDE_EXT: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
+/** The frame rates the render service takes; a graphic for a 25 fps cut renders at the nearest, 24. */
+const RENDER_FPS = [24, 30, 60];
+
+// A video, or with width/height/duration a graphic for another app's footage:
+// a transparent canvas of that size, optionally with a guide frame and an
+// origin to send it back to (shared/graphic.ts). OpenVideo calls this through
+// the platform's app proxy.
 app.post("/api/compositions", async (c) => {
-  const b = await c.req.json<Partial<Composition>>();
+  const b = await c.req.json<
+    Partial<Pick<Composition, "name" | "description" | "html" | "fps">> & {
+      width?: number;
+      height?: number;
+      duration?: number;
+      guide?: string;
+      origin?: unknown;
+    }
+  >();
   if (!b.name?.trim()) return c.json({ error: "name is required" }, 400);
+
+  let origin = null;
+  if (b.origin !== undefined) {
+    origin = graphicOriginOf(b.origin);
+    if (!origin) {
+      return c.json({ error: "origin must be { app: <app slug>, path: </a page of that app>, label? }" }, 400);
+    }
+  }
+
+  let html = b.html ?? "";
+  let fps = b.fps ?? 30;
+  const sized = b.width !== undefined || b.height !== undefined || b.duration !== undefined;
+  if (sized) {
+    const ok = (n: unknown, min: number, max: number) => typeof n === "number" && Number.isFinite(n) && n >= min && n <= max;
+    if (!ok(b.width, 16, 4096) || !ok(b.height, 16, 4096) || !Number.isInteger(b.width) || !Number.isInteger(b.height)) {
+      return c.json({ error: "width and height are whole pixels from 16 to 4096" }, 400);
+    }
+    if (!ok(b.duration, 0.1, 600)) return c.json({ error: "duration is seconds, from 0.1 to 600" }, 400);
+    if (!b.html) html = graphicStarterHtml(b.width!, b.height!, b.duration!);
+    fps = RENDER_FPS.reduce((best, f) => (Math.abs(f - fps) < Math.abs(best - fps) ? f : best), 30);
+  }
+
   const id = crypto.randomUUID();
+  let guideKey: string | null = null;
+  if (b.guide !== undefined) {
+    const m = typeof b.guide === "string" ? GUIDE.exec(b.guide) : null;
+    if (!m) return c.json({ error: "guide must be a data:image/jpeg, png or webp;base64 URI" }, 400);
+    const bytes = Uint8Array.from(atob(m[2]), (ch) => ch.charCodeAt(0));
+    if (bytes.byteLength > GUIDE_MAX_BYTES) return c.json({ error: "guide can be at most 6 MB" }, 413);
+    guideKey = `guides/${id}.${GUIDE_EXT[m[1]]}`;
+    await putUpload(guideKey, bytes, m[1]);
+  }
+
   await run(
-    "INSERT INTO compositions (id, name, description, html, fps) VALUES (?, ?, ?, ?, ?)",
-    [id, b.name.trim(), b.description ?? "", b.html ?? "", b.fps ?? 30],
+    "INSERT INTO compositions (id, name, description, html, fps, guide_key, origin) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    [id, b.name.trim(), b.description ?? "", html, fps, guideKey, origin ? JSON.stringify(origin) : null],
   );
   const row = await get<Composition>("SELECT * FROM compositions WHERE id = ?", [id]);
   return c.json(row && (await withLint(row)), 201);
@@ -462,16 +530,18 @@ app.put("/api/compositions/:id", async (c) => {
 });
 
 app.delete("/api/compositions/:id", async (c) => {
+  const row = await get<{ guide_key: string | null }>("SELECT guide_key FROM compositions WHERE id = ?", [c.req.param("id")]);
   await run("DELETE FROM compositions WHERE id = ?", [c.req.param("id")]);
+  if (row?.guide_key) await deleteUpload(row.guide_key);
   return c.json({ ok: true });
 });
 
 // Serve the composition wrapped in a full HTML doc with a preview harness that
 // scales it to fit and loops its GSAP timelines. Loaded by the editor iframe.
 app.get("/api/compositions/:id/preview", async (c) => {
-  const row = await get<Composition>("SELECT html FROM compositions WHERE id = ?", [c.req.param("id")]);
+  const row = await get<Composition>("SELECT html, guide_key FROM compositions WHERE id = ?", [c.req.param("id")]);
   if (!row) return c.text("Not found", 404);
-  return c.html(previewDoc(row.html));
+  return c.html(previewDoc(row.html, row.guide_key ? `/api/uploads/${encodeURIComponent(row.guide_key)}` : null));
 });
 
 // ── Brand ────────────────────────────────────────────────────────────
@@ -775,26 +845,27 @@ app.get("/api/uploads/:key{.+}", async (c) => {
 function settleIO(env: Bindings): SettleIO {
   return {
     status: (id) => getVideoRender(servicesEnv(env), id),
-    async keep(url, key) {
+    async keep(url, key, contentType) {
       const res = await fetch(url);
       if (!res.ok || !res.body) throw new Error(`could not fetch the finished render (${res.status})`);
       // R2 streams a body only when its length is known; a signed R2 link says it.
       const length = Number(res.headers.get("content-length"));
       if (length > 0) {
-        await putUpload(key, res.body, "video/mp4");
+        await putUpload(key, res.body, contentType);
         return length;
       }
       const bytes = await res.arrayBuffer();
-      await putUpload(key, bytes, "video/mp4");
+      await putUpload(key, bytes, contentType);
       return bytes.byteLength;
     },
     async asset(key, size, job) {
       // A finished composition is footage. Register it in the media library, so
       // it can be reused and, later, handed to OpenVideo as an editable clip.
       const comp = await get<{ name: string }>("SELECT name FROM compositions WHERE id = ?", [job.composition_id]);
+      const format = EXPORT_FORMATS[exportFormatOf(job.format) ?? "mp4"];
       await run(
-        "INSERT OR IGNORE INTO assets (id, key, name, content_type, size, duration) VALUES (?, ?, ?, 'video/mp4', ?, ?)",
-        [lower16(), key, `${comp?.name ?? "Export"}.mp4`, size, job.seconds],
+        "INSERT OR IGNORE INTO assets (id, key, name, content_type, size, duration) VALUES (?, ?, ?, ?, ?, ?)",
+        [lower16(), key, `${comp?.name ?? "Export"}.${format.ext}`, format.mime, size, job.seconds],
       );
       const row = await get<{ id: string }>("SELECT id FROM assets WHERE key = ?", [key]);
       return row!.id;
@@ -845,8 +916,12 @@ app.get("/api/renders/:id", async (c) => {
   return c.json(await look(row, settleIO(c.env)));
 });
 
+// { composition_id, format? }: mp4 (the default), or webm / mov with alpha
+// for a graphic to lay over footage (shared/export-format.ts).
 app.post("/api/renders", async (c) => {
-  const { composition_id } = await c.req.json<{ composition_id: string }>();
+  const { composition_id, format: asked } = await c.req.json<{ composition_id: string; format?: string }>();
+  const format = exportFormatOf(asked ?? "mp4");
+  if (!format) return c.json({ error: `format must be one of ${Object.keys(EXPORT_FORMATS).join(", ")}` }, 400);
   const comp = await get<Composition>("SELECT * FROM compositions WHERE id = ?", [composition_id]);
   if (!comp) return c.json({ error: "Composition not found" }, 404);
 
@@ -857,12 +932,12 @@ app.post("/api/renders", async (c) => {
     );
   }
 
-  // Stated on the root, so the MP4 is as long as the preview and the timeline
-  // say (see shared/length.ts).
+  // Stated on the root, so the export is as long as the preview and the
+  // timeline say (see shared/length.ts).
   const html = withLength(comp.html);
   const res = await run(
-    "INSERT INTO render_jobs (composition_id, status, seconds) VALUES (?, 'rendering', ?)",
-    [composition_id, compositionLength(html)],
+    "INSERT INTO render_jobs (composition_id, status, seconds, format) VALUES (?, 'rendering', ?, ?)",
+    [composition_id, compositionLength(html), format],
   );
   const jobId = res.lastInsertRowid as number;
 
@@ -872,7 +947,8 @@ app.post("/api/renders", async (c) => {
       html,
       fps: comp.fps,
       assets,
-      filename: `${makeKey(comp.name)}.mp4`,
+      filename: `${makeKey(comp.name)}.${EXPORT_FORMATS[format].ext}`,
+      format,
     });
     await run("UPDATE render_jobs SET service_job_id = ? WHERE id = ?", [serviceJobId, jobId]);
   } catch (err) {
@@ -1569,7 +1645,12 @@ function lower8(): string {
     .join("");
 }
 
-function previewDoc(html: string): string {
+/**
+ * `guideUrl`: a graphic's guide frame (shared/graphic.ts), drawn behind the
+ * canvas at its size. It sits outside the composition, so a render never
+ * includes it.
+ */
+function previewDoc(html: string, guideUrl: string | null = null): string {
   // Master-clock harness: one playhead drives every GSAP timeline so the editor's
   // timeline view stays in sync. Talks to the parent via postMessage:
   //   parent → iframe: { target:'hf-preview', type:'seek'|'play'|'pause', t }
@@ -1612,10 +1693,13 @@ function previewDoc(html: string): string {
       var w = +(root.dataset.width || 1920), h = +(root.dataset.height || 1080);
       root.style.width = w + 'px'; root.style.height = h + 'px';
       root.style.position = 'relative'; root.style.transformOrigin = 'top left';
+      var guide = document.getElementById('om-guide');
+      if (guide) { guide.style.width = w + 'px'; guide.style.height = h + 'px'; }
       var fit = function () {
         var s = Math.min(innerWidth / w, innerHeight / h);
         var tx = (innerWidth - w * s) / 2, ty = (innerHeight - h * s) / 2;
         root.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + s + ')';
+        if (guide) guide.style.transform = root.style.transform;
       };
       fit(); addEventListener('resize', fit);
       var hold = document.getElementById('om-unfitted'); if (hold) hold.remove();
@@ -1712,6 +1796,7 @@ ${fonts}
 <style>html,body{margin:0;padding:0;background:#000;overflow:hidden}</style>
 <style id="om-unfitted">body > [data-composition-id]{opacity:0}</style>
 </head><body>
+${guideUrl ? `<img id="om-guide" src="${guideUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}" alt="" style="position:absolute;left:0;top:0;transform-origin:top left;object-fit:cover;pointer-events:none" />` : ""}
 ${rewritten}
 <script>${harness}</script>
 </body></html>`;

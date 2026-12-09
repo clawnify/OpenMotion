@@ -17,7 +17,13 @@ CREATE TABLE IF NOT EXISTS compositions (
   html TEXT NOT NULL DEFAULT '',
   fps INTEGER NOT NULL DEFAULT 30,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  -- A graphic made for another app (shared/graphic.ts). guide_key: a frame of
+  -- the shot it goes over, in R2, shown behind the canvas in the preview and
+  -- never rendered. origin: JSON {app, path, label}, where "Use in edit"
+  -- sends the finished graphic back.
+  guide_key TEXT,
+  origin TEXT
 );
 
 -- Media library: logos, product-demo clips, images the user uploads. Stored in
@@ -53,8 +59,8 @@ CREATE TABLE IF NOT EXISTS assets (
   words TEXT
 );
 
--- Render jobs: one row per render. The MP4 is stored in R2 and served from
--- output_url. status: rendering | completed | failed.
+-- Render jobs: one row per render. The file (MP4, or a transparent WebM or
+-- MOV) is stored in R2 and served from output_url. status: rendering | completed | failed.
 CREATE TABLE IF NOT EXISTS render_jobs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   composition_id TEXT NOT NULL,
@@ -71,7 +77,9 @@ CREATE TABLE IF NOT EXISTS render_jobs (
   -- is polled until it lands (src/server/exports.ts).
   service_job_id TEXT,
   -- The video's length when it was exported, for the media-library asset.
-  seconds REAL
+  seconds REAL,
+  -- mp4, or webm / mov with an alpha channel (shared/export-format.ts).
+  format TEXT NOT NULL DEFAULT 'mp4'
 );
 
 CREATE INDEX IF NOT EXISTS idx_render_jobs_composition ON render_jobs(composition_id);
