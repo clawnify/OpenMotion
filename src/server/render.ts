@@ -1,5 +1,6 @@
 import { startVideoRender, type ServicesEnv } from "@clawnify/services";
 import { getUploadBytes } from "./uploads";
+import type { ExportFormat } from "../shared/export-format.ts";
 
 interface Asset {
   key: string;
@@ -10,6 +11,7 @@ interface RenderArgs {
   fps: number;
   assets: Asset[];
   filename: string;
+  format: ExportFormat;
 }
 
 function bytesToBase64(buf: ArrayBuffer): string {
@@ -23,7 +25,7 @@ function bytesToBase64(buf: ArrayBuffer): string {
 }
 
 /**
- * Start rendering a composition to MP4 on the managed Clawnify render service
+ * Start rendering a composition to MP4 (or a transparent WebM or MOV) on the managed Clawnify render service
  * (services.clawnify.com/video/render, HyperFrames in a container) and return
  * the service's job id at once. The render runs to the end on its own; poll it
  * with getVideoRender (see exports.ts). Only the assets the HTML references are
@@ -45,7 +47,7 @@ export async function startRender(env: ServicesEnv, args: RenderArgs): Promise<s
   const job = await startVideoRender(env, {
     html: args.html,
     fps: args.fps as 24 | 30 | 60,
-    format: "mp4",
+    format: args.format,
     filename: args.filename,
     assets,
   });

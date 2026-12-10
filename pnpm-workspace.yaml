@@ -4,4 +4,4 @@ allowBuilds:
   workerd: true
 minimumReleaseAgeExclude:
   - '@clawnify/services@0.2.0 || 0.3.0 || 0.4.0 || 0.6.1'
-  - '@clawnify/app@0.4.17'
+  - '@clawnify/app@0.4.17 || 0.4.19'

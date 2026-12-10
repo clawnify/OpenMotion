@@ -14,6 +14,7 @@ function job(over: Partial<RenderJob> = {}): RenderJob {
     asset_id: null,
     service_job_id: "3f1c2b9e-0000-4000-8000-000000000001",
     seconds: 12.5,
+    format: "mp4",
     created_at: "2026-10-05 11:59:00",
     updated_at: "2026-10-05 11:59:00",
     ...over,
@@ -30,8 +31,8 @@ function io(answer: Awaited<ReturnType<SettleIO["status"]>> | Error) {
       if (answer instanceof Error) throw answer;
       return answer;
     },
-    async keep(url, key) {
-      calls.push(`keep ${url} -> ${key}`);
+    async keep(url, key, contentType) {
+      calls.push(`keep ${url} -> ${key}${contentType === "video/mp4" ? "" : ` (${contentType})`}`);
       return 1234;
     },
     async asset(key, size, j) {
@@ -110,4 +111,18 @@ test("an export from before background renders fails once it is clearly abandone
   assert.equal(out.status, "failed");
   assert.match(out.error!, /Export again/);
   assert.deepEqual(w.calls, []);
+});
+
+test("a transparent export lands as a WebM, under its own extension and type", async () => {
+  const w = io({ job_id: "x", status: "done", url: "https://r2.example/out.webm?sig" });
+  await settle(job({ format: "webm" }), w.fake, NOW);
+  const key = "renders/3f1c2b9e-0000-4000-8000-000000000001.webm";
+  assert.equal(exportKey(job().service_job_id!, "webm"), key);
+  assert.deepEqual(w.calls.slice(1), [`keep https://r2.example/out.webm?sig -> ${key} (video/webm)`, `asset ${key} 1234 12.5`]);
+});
+
+test("a row from before formats settles as the MP4 it is", async () => {
+  const w = io({ job_id: "x", status: "done", url: "https://r2.example/out.mp4" });
+  await settle(job({ format: undefined as never }), w.fake, NOW);
+  assert.match(w.calls[1], /\.mp4$/);
 });

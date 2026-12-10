@@ -590,7 +590,7 @@ captions only to a demo you will not rebuild.
 |--------|------|---------|
 | GET  | `/api/compositions` | List compositions |
 | GET  | `/api/compositions/{id}` | Get one (includes `html` and `lint`) |
-| POST | `/api/compositions` | Create `{ name, description?, html?, fps? }` → the row with `lint` |
+| POST | `/api/compositions` | Create `{ name, description?, html?, fps? }`, or a graphic with `width, height, duration, guide?, origin?` (see Graphics for another app) → the row with `lint` |
 | POST | `/api/demos/outline` | A page's screenshot and visible controls, after optional steps (plan a demo) |
 | POST | `/api/demos` | Make a product demo of a link, or refresh one (`composition_id`) |
 | POST | `/api/compositions/screen-demo` | Build a product demo from stills you already have |
@@ -611,7 +611,7 @@ captions only to a demo you will not rebuild.
 | POST | `/api/presenters` | Photo + voice clip to a talking-head video `{ image_asset_id, audio_asset_id, consent: true }` → the job at once |
 | GET  | `/api/presenters/{id}` | One presenter: poll it until `status` is `completed` (`asset_id`) or `failed` |
 | GET  | `/api/presenters` | List presenters, newest first: `?limit=` (default 20), `?before=<id>` for older |
-| POST | `/api/renders` | Export an MP4 `{ composition_id }` (only when a file is asked for) → returns the job at once |
+| POST | `/api/renders` | Export `{ composition_id, format? }`: `mp4` (default), or `webm` / `mov` with transparency (only when a file is asked for) → returns the job at once |
 | GET  | `/api/renders/{id}` | One export: poll it until `status` is `completed` or `failed` |
 | GET  | `/api/renders` | List exports, newest first: `?composition_id=`, `?limit=` (default 50, max 100), `?before=<id>` for older |
 
@@ -676,6 +676,34 @@ again). While rendering, `phase: "queued"` means it waits for the org's other
 renders. Nothing is lost if you stop polling: the next look (yours, the
 editor's, the export list's) finishes it. In the app this is the **Export**
 button.
+
+`format` is `mp4` unless the user wants a graphic to lay over footage: then
+`webm` (VP9 with an alpha channel, what OpenVideo takes) or `mov` (ProRes
+4444, for desktop editors). In those two, everything the composition does not
+draw is transparent: the renderer clears the page's and the root's
+backgrounds, so a full-frame backdrop has to be its own element.
+
+## Graphics for another app
+
+A graphic is a composition laid over someone's footage, usually asked for by
+OpenVideo ("Add motion graphic"; this app declares `motion-graphics` in
+`app.provides`). OpenVideo creates it through the platform's app proxy:
+
+`POST /api/compositions { name, width, height, duration, fps?, guide?, origin? }`
+
+- `width`, `height` (16 to 4096) and `duration` (seconds) are the shot's. With
+  no `html`, the composition starts as a transparent canvas with one label.
+  `fps` is rounded to 24, 30 or 60, the rates the renderer takes.
+- `guide`: a frame of the shot as a `data:image/jpeg|png|webp;base64,` URI (at
+  most 6 MB). The editor shows it behind the canvas; it is never part of the
+  HTML, so no export contains it. The row answers with `guide_url`.
+- `origin`: `{ app, path, label? }`, the app's slug and the page to return to.
+  The editor then shows **Use in edit**, which renders a transparent WebM and
+  opens `path` on that app with `motion_composition` and `motion_render` added
+  to its query. The row answers with `origin`.
+
+When you change a graphic, keep its root transparent and draw only what goes
+over the shot: an outline, an arrow, a label. Place it against the guide.
 
 ## How rendering works (so you can reason about failures)
 

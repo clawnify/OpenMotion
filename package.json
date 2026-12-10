@@ -11,7 +11,7 @@
     "deploy": "clawnify deploy"
   },
   "dependencies": {
-    "@clawnify/app": "^0.4.17",
+    "@clawnify/app": "^0.4.19",
     "@clawnify/connections": "^0.6.0",
     "@clawnify/db": "^0.4.4",
     "@clawnify/services": "^0.6.1",
