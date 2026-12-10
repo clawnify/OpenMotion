@@ -191,7 +191,15 @@ app.post("/api/compositions", async (c) => {
   if (b.guide !== undefined) {
     const m = typeof b.guide === "string" ? GUIDE.exec(b.guide) : null;
     if (!m) return c.json({ error: "guide must be a data:image/jpeg, png or webp;base64 URI" }, 400);
-    const bytes = Uint8Array.from(atob(m[2]), (ch) => ch.charCodeAt(0));
+    // Refuse an oversized guide by its encoded length, before decoding it.
+    if (m[2].length > Math.ceil(GUIDE_MAX_BYTES / 3) * 4) return c.json({ error: "guide can be at most 6 MB" }, 413);
+    let decoded: string;
+    try {
+      decoded = atob(m[2]);
+    } catch {
+      return c.json({ error: "guide is not valid base64" }, 400);
+    }
+    const bytes = Uint8Array.from(decoded, (ch) => ch.charCodeAt(0));
     if (bytes.byteLength > GUIDE_MAX_BYTES) return c.json({ error: "guide can be at most 6 MB" }, 413);
     guideKey = `guides/${id}.${GUIDE_EXT[m[1]]}`;
     await putUpload(guideKey, bytes, m[1]);

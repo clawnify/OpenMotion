@@ -33,8 +33,13 @@ export function graphicOriginOf(value: unknown): GraphicOrigin | null {
   const v = value as Record<string, unknown>;
   if (typeof v.app !== "string" || v.app.length > 63 || !APP_SLUG.test(v.app)) return null;
   if (typeof v.path !== "string" || v.path.length > 1500 || !APP_PATH.test(v.path)) return null;
+  // A URL resolves "." and ".." segments, which can turn "/..//host" into "//host":
+  // keep the path as it resolves, and check that again.
+  const url = new URL(v.path, "https://app.invalid");
+  const path = url.pathname + url.search + url.hash;
+  if (url.origin !== "https://app.invalid" || !APP_PATH.test(path)) return null;
   const label = typeof v.label === "string" ? v.label.trim().slice(0, 120) : "";
-  return { app: v.app, path: v.path, label };
+  return { app: v.app, path, label };
 }
 
 /** The origin as stored (compositions.origin, JSON), or null. */

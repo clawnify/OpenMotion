@@ -1004,7 +1004,9 @@ function Editor({
                 <Sparkles className="w-4 h-4" /> Ask AI
               </button>
             )}
-            {comp.origin && <UseInEdit comp={comp} origin={comp.origin} beforeExport={saveIfChanged} />}
+            {comp.origin && (
+              <UseInEdit comp={comp} origin={comp.origin} content={`${fps}\n${html}`} beforeExport={saveIfChanged} />
+            )}
             <ExportMenu
               comp={{ ...comp, name }}
               changes={changes}
@@ -2473,15 +2475,25 @@ function ExportMenu({
 function UseInEdit({
   comp,
   origin,
+  content,
   beforeExport,
 }: {
   comp: Composition;
   origin: GraphicOrigin;
+  /** What a render draws (fps and HTML, as on screen). */
+  content: string;
   beforeExport: () => Promise<void>;
 }) {
   const [job, setJob] = useState<RenderJob | null>(null);
   const [err, setErr] = useState("");
   const where = origin.label || "the editor";
+
+  // A render holds the graphic as it was when it started. After any edit it is
+  // stale: forget it, so a finished one is not sent back and a running one does
+  // not move the person away mid-edit. The next click renders what is on screen.
+  useEffect(() => {
+    setJob(null);
+  }, [content]);
 
   function sendBack(j: RenderJob) {
     openInDashboard({ kind: "app", slug: origin.app, path: returnPath(origin, comp.id, j.id) });

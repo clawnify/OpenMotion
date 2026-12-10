@@ -25,6 +25,9 @@ test("an origin that could send someone elsewhere is refused", () => {
     { app: "open-video", path: "edits/p1" },
     { app: "open-video", path: "/a b" },
     { app: "open-video", path: "/" + "a".repeat(1500) },
+    { app: "open-video", path: "/..//evil.example" },
+    { app: "open-video", path: "/.//evil.example" },
+    { app: "open-video", path: "/%2e%2e//evil.example" },
   ]) {
     assert.equal(graphicOriginOf(bad), null, JSON.stringify(bad));
   }
