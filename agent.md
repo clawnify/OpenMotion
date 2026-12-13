@@ -601,6 +601,10 @@ captions only to a demo you will not rebuild.
 | DELETE | `/api/brand` | Clear the brand |
 | GET  | `/api/assets` | List the media library (a sound with its `loudness` and `peak_at`, a voice with its `word_count`) |
 | POST | `/api/assets` | Upload: multipart field `file` (30 MB), or the file as the body with `?name=` |
+| POST | `/api/assets/uploads` | Open a chunked R2 multipart upload `{ name, type?, size? }` → `{ key, upload_id, part_size }` |
+| PUT  | `/api/assets/uploads/{key}/parts/{partNumber}` | Upload one chunk `?upload_id=` (raw body with `Content-Length`) → `{ part_number, etag }` |
+| POST | `/api/assets/uploads/{key}/complete` | Complete a multipart upload `{ upload_id, name, type?, duration?, parts }` → the asset |
+| DELETE | `/api/assets/uploads/{key}` | Abort an unfinished multipart upload `?upload_id=` |
 | GET  | `/api/assets/{id}` | One asset, with its `words`; measures an older sound on its first read |
 | POST | `/api/assets/{id}/transcribe` | The words spoken in a sound or video, with their times `{ language? }` |
 | GET  | `/api/assets/{id}/captions` | Its words as caption lines: `?offset=` (the clip's `data-start`), `?max_words=` |
