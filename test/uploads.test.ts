@@ -41,8 +41,9 @@ test("makeKey sanitizes dot-prefixed and double-dot names so keys stay safe", ()
   }
 });
 
-test("inferMediaType fills in video/quicktime when browsers omit type on .MOV", () => {
+test("inferMediaType fills in video/quicktime when browsers omit type or report octet-stream on .MOV", () => {
   assert.equal(inferMediaType("IMG_5903.MOV", ""), "video/quicktime");
+  assert.equal(inferMediaType("IMG_5903.MOV", "application/octet-stream"), "video/quicktime");
   assert.equal(inferMediaType("clip.mp4", "video/mp4; codecs=avc1"), "video/mp4");
   assert.equal(inferMediaType("unknown.bin", ""), "application/octet-stream");
 });

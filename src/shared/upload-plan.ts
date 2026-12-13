@@ -60,10 +60,10 @@ const MIME_BY_EXT: Record<string, string> = {
   svg: "image/svg+xml",
 };
 
-/** Infer a media MIME type when the browser reports an empty string (common for .MOV). */
+/** Infer a media MIME type when the browser reports empty or generic octet-stream (common for .MOV). */
 export function inferMediaType(name: string, reportedType?: string): string {
   const clean = reportedType?.split(";")[0].trim();
-  if (clean) return clean;
+  if (clean && clean.toLowerCase() !== "application/octet-stream") return clean;
   const ext = name.split(".").pop()?.toLowerCase() ?? "";
   return MIME_BY_EXT[ext] ?? "application/octet-stream";
 }

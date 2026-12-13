@@ -798,7 +798,7 @@ app.post("/api/assets/uploads", async (c) => {
   const parsed = startMultipartBody.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return c.json({ error: "name is required" }, 400);
   const { name, type } = parsed.data;
-  const contentType = inferMediaType(name, type === "application/octet-stream" ? undefined : type);
+  const contentType = inferMediaType(name, type);
   const key = uploadKey(name);
   const created = await createMultipartUpload(key, contentType);
   return c.json({ key: created.key, upload_id: created.uploadId, part_size: PART_BYTES }, 201);
@@ -869,7 +869,7 @@ app.post("/api/assets/uploads/:key/complete", async (c) => {
     throw err;
   }
 
-  const contentType = inferMediaType(name, type === "application/octet-stream" ? undefined : type);
+  const contentType = inferMediaType(name, type);
   const row = await registerAsset({ key, name, contentType, size, durRaw: duration });
   return c.json(row, 201);
 });
