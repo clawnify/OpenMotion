@@ -16,6 +16,8 @@ import { returnPath, type GraphicOrigin } from "../shared/graphic";
 import { FORMATS, formatOf, frameOf, ratioLabel, withFrame } from "../shared/format";
 import { applyLayout, motionStart, type DemoLayout } from "../shared/screen-demo";
 import { mediaHtml, mediaId, mediaKind, placeMedia } from "../shared/media";
+import { formatBytes } from "../shared/upload-plan";
+import { cancelUpload, onUploaded, retryUpload, startUpload, useUploads, type UploadItem } from "./uploads";
 import { Timeline, type TimelineEdit } from "./timeline";
 import { compositionLength } from "../shared/length";
 import type { Lint } from "../server/lint";
@@ -1650,28 +1652,61 @@ function toHex(color: string): string {
 
 // ── media ────────────────────────────────────────────────────────────
 
-/** A file's length in seconds, read from its metadata; null for a still, or
- *  when it cannot be read in 3 s. Measured here because the upload streams the
- *  bytes away and the server never decodes media. */
-function probeFile(file: File): Promise<number | null> {
-  if (!/^(video|audio)\//.test(file.type)) return Promise.resolve(null);
-  return new Promise((done) => {
-    const url = URL.createObjectURL(file);
-    const el = document.createElement(file.type.startsWith("audio/") ? "audio" : "video");
-    const finish = (d: number | null) => {
-      clearTimeout(timer);
-      URL.revokeObjectURL(url);
-      done(d);
-    };
-    const timer = setTimeout(() => finish(null), 3000);
-    el.preload = "metadata";
-    el.onloadedmetadata = () => finish(Number.isFinite(el.duration) && el.duration > 0 ? el.duration : null);
-    el.onerror = () => finish(null);
-    el.src = url;
-  });
-}
-
 const fmtSeconds = (d: number) => (d >= 60 ? `${Math.floor(d / 60)}:${String(Math.round(d % 60)).padStart(2, "0")}` : `${d.toFixed(1)} s`);
+
+function UploadTray({ uploads }: { uploads: UploadItem[] }) {
+  if (uploads.length === 0) return null;
+  return (
+    <ul className="mb-3 space-y-1.5" aria-label="Uploads">
+      {uploads.map((u) => {
+        const pct = u.size ? Math.min(100, Math.round((u.sent / u.size) * 100)) : 0;
+        return (
+          <li key={u.id} className="rounded-sm bg-surface shadow-edge px-2 py-1.5">
+            <div className="flex items-center gap-1.5">
+              <span className="flex-1 min-w-0 truncate text-fine" title={u.name}>
+                {u.name}
+              </span>
+              {u.status === "failed" && (
+                <button onClick={() => retryUpload(u.id)} className="text-fine text-foreground hover:underline shrink-0">
+                  Retry
+                </button>
+              )}
+              <button
+                onClick={() => cancelUpload(u.id)}
+                className="grid place-items-center w-5 h-5 rounded-xs text-faint hover:text-foreground hover:bg-surface-sunken shrink-0"
+                aria-label={u.status === "failed" ? `Discard ${u.name}` : `Cancel uploading ${u.name}`}
+                title={u.status === "failed" ? "Discard" : "Cancel upload"}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {u.status === "failed" ? (
+              <p className="text-fine text-danger mt-0.5 [overflow-wrap:anywhere]">{u.error}</p>
+            ) : (
+              <>
+                <div
+                  className="mt-1 h-1 rounded-full bg-border overflow-hidden"
+                  role="progressbar"
+                  aria-label={`Uploading ${u.name}`}
+                  aria-valuenow={pct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div className="h-full bg-primary transition-[width]" style={{ width: `${pct}%` }} />
+                </div>
+                <p className="text-fine text-muted mt-0.5 tabular-nums">
+                  {u.status === "finishing"
+                    ? "Adding to the library…"
+                    : `${pct}% of ${formatBytes(u.size)}`}
+                </p>
+              </>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 
 /**
  * The Media library beside the preview, as in OpenVideo: click an item to put
@@ -1680,11 +1715,10 @@ const fmtSeconds = (d: number) => (d >= 60 ? `${Math.floor(d / 60)}:${String(Mat
 function MediaSidebar({ changes, onAdd, grid }: { changes: number; onAdd?: (a: Asset) => void; grid?: boolean }) {
   const [assets, setAssets] = useState<Asset[] | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
-  const [uploading, setUploading] = useState(false);
-  const [uploadErr, setUploadErr] = useState("");
   const [dragging, setDragging] = useState(false);
   const [confirmDel, setConfirmDel] = useState<Asset | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const uploads = useUploads();
 
   async function load() {
     setAssets(await api.get<Asset[]>("/api/assets"));
@@ -1692,42 +1726,16 @@ function MediaSidebar({ changes, onAdd, grid }: { changes: number; onAdd?: (a: A
   useEffect(() => {
     load();
   }, [changes]);
-
-  async function upload(files: FileList | null) {
-    if (!files?.length) return;
-    setUploading(true);
-    setUploadErr("");
-    const failed: string[] = [];
-    try {
-      for (const f of Array.from(files)) {
-        const probe = probeFile(f);
-        // The file itself is the body, so the server streams it to storage
-        // instead of holding it: a big clip uploads like a small one.
-        const res = await fetch(`/api/assets?name=${encodeURIComponent(f.name)}`, {
-          method: "POST",
-          headers: { "Content-Type": f.type || "application/octet-stream" },
-          body: f,
-        });
-        if (!res.ok) {
-          // A file past the platform's request limit is turned away before it
-          // reaches the app, as a 413 with no JSON.
-          const msg = await res.json().then((b) => (b as { error?: string }).error).catch(() => null);
-          failed.push(res.status === 413 && !msg ? `${f.name} is too big to upload here. Shorten or compress it.` : `${f.name}: ${msg || `upload failed (${res.status})`}`);
-          continue;
-        }
-        const row = (await res.json()) as Asset;
-        // The length lands after the upload, so a slow probe never holds it up.
-        const duration = await probe;
-        if (duration) await api.send("PATCH", `/api/assets/${row.id}`, { duration });
-      }
-      await load();
-    } catch (e) {
-      failed.push(String((e as Error).message || e));
-    } finally {
-      setUploading(false);
-      setUploadErr(failed.join(" "));
-    }
-  }
+  useEffect(() => {
+    return onUploaded((asset) => {
+      setAssets((prev) => {
+        if (!prev) return [asset as Asset];
+        const idx = prev.findIndex((x) => x.id === asset.id);
+        if (idx >= 0) return prev.map((x) => (x.id === asset.id ? { ...x, ...asset } : x));
+        return [asset as Asset, ...prev];
+      });
+    });
+  }, []);
 
   async function del(id: string) {
     await api.send("DELETE", `/api/assets/${id}`);
@@ -1770,22 +1778,13 @@ function MediaSidebar({ changes, onAdd, grid }: { changes: number; onAdd?: (a: A
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);
-        upload(e.dataTransfer.files);
+        startUpload(e.dataTransfer.files);
       }}
     >
-      {uploadErr && (
-        <div role="alert" className="mx-4 mt-4 flex items-start gap-2 rounded-sm bg-danger-tint px-3 py-2 text-body-sm text-danger">
-          <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-          <span className="flex-1 min-w-0 [overflow-wrap:anywhere]">{uploadErr}</span>
-          <button onClick={() => setUploadErr("")} className={btnIcon} aria-label="Dismiss">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
       <div className="px-4 pt-4 pb-2 shrink-0 flex items-center gap-2">
         <h2 className="flex-1 text-label text-muted">Media</h2>
-        <button onClick={() => fileRef.current?.click()} disabled={uploading} className={btnSecondary}>
-          {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+        <button onClick={() => fileRef.current?.click()} className={btnSecondary}>
+          <Upload className="w-4 h-4" />
           Upload
         </button>
         <input
@@ -1795,14 +1794,15 @@ function MediaSidebar({ changes, onAdd, grid }: { changes: number; onAdd?: (a: A
           multiple
           hidden
           onChange={(e) => {
-            upload(e.target.files);
+            startUpload(e.target.files);
             e.target.value = "";
           }}
         />
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 pb-4 min-h-0">
-        {assets?.length === 0 && (
+        <UploadTray uploads={uploads} />
+        {assets?.length === 0 && uploads.length === 0 && (
           <EmptyState
             icon={<Film className="w-8 h-8" />}
             title="No media yet"

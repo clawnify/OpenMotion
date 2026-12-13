@@ -58,6 +58,40 @@ export async function deleteUpload(key: string): Promise<void> {
   await _bucket.delete(key);
 }
 
+export async function createMultipartUpload(
+  key: string,
+  contentType: string,
+): Promise<{ key: string; uploadId: string }> {
+  const up = await _bucket.createMultipartUpload(key, { httpMetadata: { contentType } });
+  return { key: up.key, uploadId: up.uploadId };
+}
+
+export async function uploadMultipartPart(
+  key: string,
+  uploadId: string,
+  partNumber: number,
+  data: ArrayBuffer | Uint8Array | ReadableStream,
+): Promise<{ partNumber: number; etag: string }> {
+  const up = _bucket.resumeMultipartUpload(key, uploadId);
+  const part = await up.uploadPart(partNumber, data);
+  return { partNumber: part.partNumber, etag: part.etag };
+}
+
+export async function completeMultipartUpload(
+  key: string,
+  uploadId: string,
+  parts: { partNumber: number; etag: string }[],
+): Promise<number> {
+  const up = _bucket.resumeMultipartUpload(key, uploadId);
+  const obj = await up.complete(parts);
+  return obj.size;
+}
+
+export async function abortMultipartUpload(key: string, uploadId: string): Promise<void> {
+  const up = _bucket.resumeMultipartUpload(key, uploadId);
+  await up.abort();
+}
+
 /** Filesystem-safe, collision-resistant key from an original filename. */
 export function makeKey(filename: string): string {
   const clean = filename.toLowerCase().replace(/[^a-z0-9.\-]+/g, "-").replace(/^-+|-+$/g, "");

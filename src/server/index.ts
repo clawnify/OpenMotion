@@ -8,8 +8,19 @@ import {
   getUploadBytes,
   getUploadBlob,
   deleteUpload,
+  createMultipartUpload,
+  uploadMultipartPart,
+  completeMultipartUpload,
+  abortMultipartUpload,
   makeKey,
 } from "./uploads";
+import {
+  MAX_PARTS,
+  PART_BYTES,
+  PART_MAX_BYTES,
+  inferMediaType,
+  isSafeUploadKey,
+} from "../shared/upload-plan";
 import { startRender } from "./render";
 import { settle, type RenderJob, type SettleIO } from "./exports";
 import { EXPORT_FORMATS, exportFormatOf } from "../shared/export-format";
@@ -705,6 +716,28 @@ function uploadKey(filename: string): string {
   return dot > 0 ? `${key.slice(0, dot)}-${suffix}${key.slice(dot)}` : `${key}-${suffix}`;
 }
 
+async function registerAsset(opts: {
+  key: string;
+  name: string;
+  contentType: string;
+  size: number;
+  durRaw?: unknown;
+}): Promise<Asset | undefined> {
+  // Client-probed media length (seconds) — see schema note on assets.duration.
+  const dur = Number(opts.durRaw);
+  const duration = Number.isFinite(dur) && dur > 0 ? dur : null;
+
+  // A sound is measured now, so an agent mixing it has its numbers at once.
+  const measure = opts.contentType.startsWith("audio/") ? await measureStored(opts.key, opts.size) : undefined;
+
+  const res = await run(
+    `INSERT INTO assets (key, name, content_type, size, duration, loudness, peak_at, measured_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ${measure === undefined ? "NULL" : "datetime('now')"})`,
+    [opts.key, opts.name, opts.contentType, opts.size, duration, measure?.loudness ?? null, measure?.peak_at ?? null],
+  );
+  return get<Asset>("SELECT * FROM assets WHERE rowid = ?", [res.lastInsertRowid]);
+}
+
 // Upload to the media library, two ways:
 // - raw: the file is the body, `Content-Type` its type, `?name=` its file
 //   name, `?duration=` its seconds. Streamed straight to storage, so any size
@@ -749,21 +782,105 @@ app.post("/api/assets", async (c) => {
 
   const key = uploadKey(name);
   const size = await putUpload(key, body, contentType);
-
-  // Client-probed media length (seconds) — see schema note on assets.duration.
-  const dur = Number(durRaw);
-  const duration = Number.isFinite(dur) && dur > 0 ? dur : null;
-
-  // A sound is measured now, so an agent mixing it has its numbers at once.
-  const measure = contentType.startsWith("audio/") ? await measureStored(key, size) : undefined;
-
-  const res = await run(
-    `INSERT INTO assets (key, name, content_type, size, duration, loudness, peak_at, measured_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ${measure === undefined ? "NULL" : "datetime('now')"})`,
-    [key, name, contentType, size, duration, measure?.loudness ?? null, measure?.peak_at ?? null],
-  );
-  const row = await get<Asset>("SELECT * FROM assets WHERE rowid = ?", [res.lastInsertRowid]);
+  const row = await registerAsset({ key, name, contentType, size, durRaw });
   return c.json(row, 201);
+});
+
+const startMultipartBody = z.object({
+  name: z.string().trim().min(1).max(200),
+  type: z.string().optional(),
+  size: z.number().int().positive().max(PART_BYTES * MAX_PARTS).optional(),
+});
+
+// Open a chunked R2 multipart upload for files larger than the edge Worker's
+// single-request limit.
+app.post("/api/assets/uploads", async (c) => {
+  const parsed = startMultipartBody.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "name is required" }, 400);
+  const { name, type } = parsed.data;
+  const contentType = inferMediaType(name, type === "application/octet-stream" ? undefined : type);
+  const key = uploadKey(name);
+  const created = await createMultipartUpload(key, contentType);
+  return c.json({ key: created.key, upload_id: created.uploadId, part_size: PART_BYTES }, 201);
+});
+
+function isMissingUploadError(err: unknown): boolean {
+  const msg = String((err as Error)?.message ?? err);
+  return /NoSuchUpload|multipart upload.*not found|does not exist/i.test(msg);
+}
+
+// Upload one part of an open R2 multipart upload.
+app.put("/api/assets/uploads/:key/parts/:partNumber", async (c) => {
+  const key = c.req.param("key");
+  const uploadId = c.req.query("upload_id") || "";
+  const partNumber = Number(c.req.param("partNumber"));
+  if (!isSafeUploadKey(key) || !uploadId || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > MAX_PARTS) {
+    return c.json({ error: "Invalid upload key, upload_id, or part number" }, 400);
+  }
+  const length = Number(c.req.header("Content-Length"));
+  if (!(length > 0)) return c.json({ error: "Send the part with a Content-Length" }, 411);
+  if (length > PART_MAX_BYTES) return c.json({ error: "Part exceeds maximum chunk size" }, 413);
+  const raw = c.req.raw.body;
+  if (!raw) return c.json({ error: "No part data provided" }, 400);
+
+  try {
+    const part = await uploadMultipartPart(key, uploadId, partNumber, raw);
+    return c.json({ part_number: part.partNumber, etag: part.etag });
+  } catch (err) {
+    if (isMissingUploadError(err)) return c.json({ error: "Upload session expired or not found" }, 404);
+    throw err;
+  }
+});
+
+const completeMultipartBody = z.object({
+  upload_id: z.string().min(1),
+  name: z.string().trim().min(1).max(200),
+  type: z.string().optional(),
+  duration: z.number().finite().positive().nullable().optional(),
+  parts: z
+    .array(z.object({ part_number: z.number().int().min(1).max(MAX_PARTS), etag: z.string().min(1) }))
+    .min(1)
+    .max(MAX_PARTS),
+});
+
+// Finalize an R2 multipart upload and add the resulting object to the library.
+app.post("/api/assets/uploads/:key/complete", async (c) => {
+  const key = c.req.param("key");
+  if (!isSafeUploadKey(key)) return c.json({ error: "Invalid upload key" }, 400);
+  const parsed = completeMultipartBody.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "upload_id, name, and parts are required" }, 400);
+
+  const { upload_id, name, type, duration, parts } = parsed.data;
+  const deduped = new Map<number, string>();
+  for (const p of parts) deduped.set(p.part_number, p.etag);
+  const sortedParts = [...deduped.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([partNumber, etag]) => ({ partNumber, etag }));
+
+  let size: number;
+  try {
+    size = await completeMultipartUpload(key, upload_id, sortedParts);
+  } catch (err) {
+    if (isMissingUploadError(err)) return c.json({ error: "Upload session expired or not found" }, 404);
+    throw err;
+  }
+
+  const contentType = inferMediaType(name, type === "application/octet-stream" ? undefined : type);
+  const row = await registerAsset({ key, name, contentType, size, durRaw: duration });
+  return c.json(row, 201);
+});
+
+// Cancel an unfinished R2 multipart upload and discard any uploaded parts.
+app.delete("/api/assets/uploads/:key", async (c) => {
+  const key = c.req.param("key");
+  const uploadId = c.req.query("upload_id") || "";
+  if (!isSafeUploadKey(key) || !uploadId) return c.json({ error: "Invalid upload key or upload_id" }, 400);
+  try {
+    await abortMultipartUpload(key, uploadId);
+  } catch (err) {
+    if (!isMissingUploadError(err)) throw err;
+  }
+  return c.json({ ok: true });
 });
 
 // One asset. A sound from before the app measured sounds is measured on its
