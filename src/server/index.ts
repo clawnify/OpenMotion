@@ -710,7 +710,7 @@ async function measureStored(key: string, size: number) {
  *  long as the transfer, so two uploads of one name would both find it free and
  *  the second would overwrite the first's file. */
 function uploadKey(filename: string): string {
-  const key = makeKey(filename);
+  const key = makeKey(filename).slice(0, 200).replace(/[.-]+$/g, "") || "file";
   const dot = key.lastIndexOf(".");
   const suffix = lower8();
   return dot > 0 ? `${key.slice(0, dot)}-${suffix}${key.slice(dot)}` : `${key}-${suffix}`;
@@ -861,7 +861,11 @@ app.post("/api/assets/uploads/:key/complete", async (c) => {
   try {
     size = await completeMultipartUpload(key, upload_id, sortedParts);
   } catch (err) {
-    if (isMissingUploadError(err)) return c.json({ error: "Upload session expired or not found" }, 404);
+    if (isMissingUploadError(err)) {
+      const existing = await get<Asset>("SELECT * FROM assets WHERE key = ?", [key]);
+      if (existing) return c.json(existing, 200);
+      return c.json({ error: "Upload session expired or not found" }, 404);
+    }
     throw err;
   }
 

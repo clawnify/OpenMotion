@@ -46,6 +46,7 @@ interface Job extends UploadItem {
   contentType: string;
   durationPromise: Promise<number | null>;
   multipart?: MultipartSession;
+  openAbort?: AbortController;
   xhr?: XMLHttpRequest;
 }
 
@@ -202,18 +203,31 @@ async function runMultipart(id: string) {
   if (!job) return;
 
   if (!job.multipart) {
+    const openAbort = new AbortController();
+    patch(id, { openAbort });
     const open = await fetch("/api/assets/uploads", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: job.name, type: job.contentType, size: job.size }),
+      signal: openAbort.signal,
     }).catch(() => null);
-    if (!find(id)) return;
-    if (!open?.ok) {
-      const msg = open ? errorMessage(open.status, await open.text().catch(() => ""), job.name) : "Could not start the upload.";
-      fail(id, msg);
+    patch(id, { openAbort: undefined });
+    if (!open) {
+      if (find(id)) fail(id, "Could not start the upload.");
+      return;
+    }
+    if (!open.ok) {
+      if (find(id)) fail(id, errorMessage(open.status, await open.text().catch(() => ""), job.name));
       return;
     }
     const created = (await open.json()) as { key: string; upload_id: string; part_size?: number };
+    if (!find(id)) {
+      fetch(
+        `/api/assets/uploads/${encodeURIComponent(created.key)}?upload_id=${encodeURIComponent(created.upload_id)}`,
+        { method: "DELETE" },
+      ).catch(() => {});
+      return;
+    }
     patch(id, {
       multipart: {
         key: created.key,
@@ -287,6 +301,9 @@ async function runMultipart(id: string) {
   }).catch(() => null);
   if (!find(id)) return;
   if (!done?.ok) {
+    if (done?.status === 404) {
+      patch(id, { multipart: undefined, sent: 0, xhr: undefined });
+    }
     const msg = done ? errorMessage(done.status, await done.text().catch(() => ""), job.name) : "Could not finish the upload.";
     fail(id, msg);
     return;
@@ -334,9 +351,10 @@ export function retryUpload(id: string) {
 
 export function cancelUpload(id: string) {
   const job = find(id);
-  if (!job) return;
+  if (!job || job.status === "finishing") return;
   jobs = jobs.filter((j) => j.id !== id);
   emit();
+  job.openAbort?.abort();
   job.xhr?.abort();
   if (job.multipart) {
     const { key, uploadId } = job.multipart;

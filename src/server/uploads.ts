@@ -94,6 +94,10 @@ export async function abortMultipartUpload(key: string, uploadId: string): Promi
 
 /** Filesystem-safe, collision-resistant key from an original filename. */
 export function makeKey(filename: string): string {
-  const clean = filename.toLowerCase().replace(/[^a-z0-9.\-]+/g, "-").replace(/^-+|-+$/g, "");
+  const clean = filename
+    .toLowerCase()
+    .replace(/[^a-z0-9.\-]+/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[.-]+|[.-]+$/g, "");
   return clean || "file";
 }

@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { makeKey } from "../src/server/uploads.ts";
 import {
   MAX_PARTS,
   PART_BYTES,
@@ -31,6 +32,13 @@ test("isSafeUploadKey permits flat asset keys and rejects traversal or subdirect
   assert.equal(isSafeUploadKey("../secret.txt"), false);
   assert.equal(isSafeUploadKey("a..b.mov"), false);
   assert.equal(isSafeUploadKey(""), false);
+});
+
+test("makeKey sanitizes dot-prefixed and double-dot names so keys stay safe", () => {
+  for (const name of [".hidden.mov", "my..file.mov", "...", "My Clip (1).MOV"]) {
+    const clean = makeKey(name);
+    assert.equal(isSafeUploadKey(clean), true, `expected safe key for ${name}, got ${clean}`);
+  }
 });
 
 test("inferMediaType fills in video/quicktime when browsers omit type on .MOV", () => {

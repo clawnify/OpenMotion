@@ -17,7 +17,7 @@ import { FORMATS, formatOf, frameOf, ratioLabel, withFrame } from "../shared/for
 import { applyLayout, motionStart, type DemoLayout } from "../shared/screen-demo";
 import { mediaHtml, mediaId, mediaKind, placeMedia } from "../shared/media";
 import { formatBytes } from "../shared/upload-plan";
-import { cancelUpload, onUploaded, retryUpload, startUpload, useUploads, type UploadItem } from "./uploads";
+import { cancelUpload, onUploaded, retryUpload, startUpload, useUploads, type UploadItem, type UploadedAsset } from "./uploads";
 import { Timeline, type TimelineEdit } from "./timeline";
 import { compositionLength } from "../shared/length";
 import type { Lint } from "../server/lint";
@@ -1671,14 +1671,16 @@ function UploadTray({ uploads }: { uploads: UploadItem[] }) {
                   Retry
                 </button>
               )}
-              <button
-                onClick={() => cancelUpload(u.id)}
-                className="grid place-items-center w-5 h-5 rounded-xs text-faint hover:text-foreground hover:bg-surface-sunken shrink-0"
-                aria-label={u.status === "failed" ? `Discard ${u.name}` : `Cancel uploading ${u.name}`}
-                title={u.status === "failed" ? "Discard" : "Cancel upload"}
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+              {u.status !== "finishing" && (
+                <button
+                  onClick={() => cancelUpload(u.id)}
+                  className="grid place-items-center w-5 h-5 rounded-xs text-faint hover:text-foreground hover:bg-surface-sunken shrink-0"
+                  aria-label={u.status === "failed" ? `Discard ${u.name}` : `Cancel uploading ${u.name}`}
+                  title={u.status === "failed" ? "Discard" : "Cancel upload"}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
             {u.status === "failed" ? (
               <p className="text-fine text-danger mt-0.5 [overflow-wrap:anywhere]">{u.error}</p>
@@ -1708,6 +1710,19 @@ function UploadTray({ uploads }: { uploads: UploadItem[] }) {
   );
 }
 
+/** Overlay recently finished uploads onto a fetched list so a slow load never hides them. */
+function mergeArrivals(rows: Asset[], recent: UploadedAsset[]): Asset[] {
+  if (recent.length === 0) return rows;
+  const byId = new Map(recent.map((a) => [a.id, a as Asset]));
+  const merged = rows.map((r) => {
+    const fresh = byId.get(r.id);
+    if (!fresh) return r;
+    byId.delete(r.id);
+    return { ...r, ...fresh };
+  });
+  return [...byId.values(), ...merged];
+}
+
 /**
  * The Media library beside the preview, as in OpenVideo: click an item to put
  * it in the video at the playhead. Files dropped anywhere on it upload.
@@ -1718,26 +1733,29 @@ function MediaSidebar({ changes, onAdd, grid }: { changes: number; onAdd?: (a: A
   const [dragging, setDragging] = useState(false);
   const [confirmDel, setConfirmDel] = useState<Asset | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const loadSeqRef = useRef(0);
+  const arrivalsDuringLoadRef = useRef<UploadedAsset[]>([]);
   const uploads = useUploads();
 
   async function load() {
-    setAssets(await api.get<Asset[]>("/api/assets"));
+    const seq = ++loadSeqRef.current;
+    arrivalsDuringLoadRef.current = [];
+    const rows = await api.get<Asset[]>("/api/assets");
+    if (seq !== loadSeqRef.current) return;
+    setAssets(mergeArrivals(rows, arrivalsDuringLoadRef.current));
   }
   useEffect(() => {
     load();
   }, [changes]);
   useEffect(() => {
     return onUploaded((asset) => {
-      setAssets((prev) => {
-        if (!prev) return [asset as Asset];
-        const idx = prev.findIndex((x) => x.id === asset.id);
-        if (idx >= 0) return prev.map((x) => (x.id === asset.id ? { ...x, ...asset } : x));
-        return [asset as Asset, ...prev];
-      });
+      arrivalsDuringLoadRef.current = [asset, ...arrivalsDuringLoadRef.current.filter((x) => x.id !== asset.id)];
+      setAssets((prev) => mergeArrivals(prev ?? [], [asset]));
     });
   }, []);
 
   async function del(id: string) {
+    arrivalsDuringLoadRef.current = arrivalsDuringLoadRef.current.filter((x) => x.id !== id);
     await api.send("DELETE", `/api/assets/${id}`);
     load();
   }
