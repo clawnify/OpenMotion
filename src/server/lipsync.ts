@@ -51,6 +51,24 @@ export interface Take {
   duration: number;
 }
 
+export interface TakeSpec {
+  id: string;
+  name: string;
+  /** Full length of the underlying media asset, in seconds. */
+  duration: number;
+  /** Offset into the asset in seconds (default 0). */
+  trimStart?: number;
+  /** Optional cap on how many seconds to use from this take. */
+  maxDuration?: number;
+}
+
+export interface PlannedPiece {
+  index: number;
+  seconds: number;
+  /** Non-zero start offset in seconds into the take asset. */
+  trimStart?: number;
+}
+
 export interface BasePiece {
   take: Take;
   seconds: number;
@@ -58,28 +76,70 @@ export interface BasePiece {
 
 /**
  * Which stretch of which take fills the base track: takes in the order given,
- * each from its start, until the voice (plus a short tail) is covered. Joins
- * are hard cuts between takes. Returns why it can't be done instead, before
- * anything is spent.
+ * each from its trimStart (default 0) up to maxDuration (or all usable footage),
+ * until the voice (plus a short tail) is covered. Joins are hard cuts between
+ * takes. Returns why it can't be done instead, before anything is spent.
  */
-export function planBase(takes: Pick<Take, "id" | "name" | "duration">[], voiceSeconds: number):
-  | { pieces: { index: number; seconds: number }[]; seconds: number }
+export function planBase(takes: TakeSpec[], voiceSeconds: number):
+  | { pieces: PlannedPiece[]; seconds: number }
   | { error: string } {
   const need = voiceSeconds + TAIL_SECONDS;
-  const pieces: { index: number; seconds: number }[] = [];
+  const pieces: PlannedPiece[] = [];
   let have = 0;
-  for (let i = 0; i < takes.length && have < need - 1e-6; i++) {
-    const usable = takes[i].duration - TAKE_END_MARGIN;
-    if (usable < 0.5) continue;
+  let totalAvailable = 0;
+
+  for (let i = 0; i < takes.length; i++) {
+    const t = takes[i];
+    const start = t.trimStart ?? 0;
+    const explicitTrim = t.trimStart !== undefined || t.maxDuration !== undefined;
+
+    if (start < 0 || !Number.isFinite(start)) {
+      return { error: `${t.name}: start must be a non-negative number. Nothing was spent.` };
+    }
+    if (explicitTrim && start >= t.duration - 1e-6) {
+      return {
+        error: `${t.name} runs ${t.duration.toFixed(1)} s, so start ${start.toFixed(1)} s is past its end. Nothing was spent.`,
+      };
+    }
+    if (t.maxDuration !== undefined) {
+      if (!Number.isFinite(t.maxDuration) || t.maxDuration < 0.5) {
+        return { error: `${t.name}: duration must be at least 0.5 s. Nothing was spent.` };
+      }
+      if (start + t.maxDuration > t.duration + 1e-6) {
+        return {
+          error:
+            `${t.name} runs ${t.duration.toFixed(1)} s, so start ${start.toFixed(1)} s + ` +
+            `duration ${t.maxDuration.toFixed(1)} s runs past its end. Nothing was spent.`,
+        };
+      }
+    }
+
+    const usable =
+      t.maxDuration !== undefined
+        ? t.maxDuration
+        : t.duration - TAKE_END_MARGIN - start;
+
+    if (usable < 0.5) {
+      if (explicitTrim) {
+        return {
+          error: `${t.name} leaves less than 0.5 s of usable footage from start ${start.toFixed(1)} s. Nothing was spent.`,
+        };
+      }
+      continue;
+    }
+
+    totalAvailable += usable;
+    if (have >= need - 1e-6) continue;
     const s = Math.min(usable, need - have);
-    pieces.push({ index: i, seconds: round3(s) });
+    const piece: PlannedPiece = start > 0 ? { index: i, trimStart: round3(start), seconds: round3(s) } : { index: i, seconds: round3(s) };
+    pieces.push(piece);
     have += s;
   }
+
   if (have < need - 1e-6) {
-    const total = takes.reduce((n, t) => n + Math.max(0, t.duration - TAKE_END_MARGIN), 0);
     return {
       error:
-        `The voice runs ${voiceSeconds.toFixed(1)} s but the takes give ${total.toFixed(1)} s of footage. ` +
+        `The voice runs ${voiceSeconds.toFixed(1)} s but the takes give ${totalAvailable.toFixed(1)} s of footage. ` +
         `Add a longer take or more takes, or split the script. Nothing was spent.`,
     };
   }
@@ -87,7 +147,7 @@ export function planBase(takes: Pick<Take, "id" | "name" | "duration">[], voiceS
 }
 
 /** The /video/edit EDL for a planned base: vertical, cover-fitted, each take's own sound kept. */
-export function baseEdl(takes: Take[], pieces: { index: number; seconds: number }[], anchorX: number) {
+export function baseEdl(takes: Take[], pieces: PlannedPiece[], anchorX: number) {
   return {
     version: 1 as const,
     output: { width: OUTPUT.width, height: OUTPUT.height, fps: OUTPUT.fps },
@@ -96,7 +156,7 @@ export function baseEdl(takes: Take[], pieces: { index: number; seconds: number 
         id: `take-${i + 1}`,
         type: "video" as const,
         src: takes[p.index].src,
-        trimStart: 0,
+        trimStart: p.trimStart ?? 0,
         duration: p.seconds,
         fit: "cover" as const,
         anchor: { x: anchorX, y: 0.5 },

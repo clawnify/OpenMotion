@@ -164,8 +164,10 @@ them to the render service once and reuses that copy for about 30 days. Other
 files (an SVG, a font) go with each export and must stay under 20 MB together.
 
 To list what's available: `GET /api/assets` → `[{ id, key, name, content_type,
-duration }]`. A sound also carries `loudness` and `peak_at` (see Music and sound
-effects).
+duration, notes }]`. A sound also carries `loudness` and `peak_at` (see Music and
+sound effects). `PATCH /api/assets/{id}` with `{ notes: "..." }` (or `null` to
+clear) attaches free-text notes to any asset — useful for tagging recorded takes
+with visual/gesture cues or marking older takes as archived.
 Use the exact `key` in `assets/<key>`. You can upload too: a multipart
 `POST /api/assets` with the file in the field `file` (and `duration` in seconds
 for a video or sound, when you know it), up to 30 MB. A bigger file goes as the
@@ -228,21 +230,25 @@ and a **presenter**, a photo of a person animated to speak a voice clip
   demo's `pip` or `split` layout, or as a video clip of its own.
 
 - **Lip sync (the person's own footage):** `POST /api/lipsync {
-  take_asset_ids, audio_asset_id, consent: true }` (optional `anchor_x` 0-1
-  for which part of a wide take stays in the vertical frame, `max_seconds`,
-  `name`). The takes are videos the user recorded of themselves talking (with
-  sound: the model refuses a silent video), used in the order given; the voice
-  is any MP3/WAV asset, usually from `/api/speech` in their cloned voice. The
-  app cuts the takes into one vertical track as long as the voice, then fal.ai
-  reshapes only the mouth, so the result is their real face and movement
-  saying the new words. **Prefer it to a presenter whenever the user has
-  takes**: it looks like them; a presenter invents the motion. Takes shorter in
-  total than the voice are refused before anything is spent (record a longer
-  take or split the script); it never loops or cuts the voice. It answers 202,
-  `status: "editing"`; check `GET /api/lipsync/{id}` after about a minute, then
-  every 30 seconds, through `syncing` to `completed` (`asset_id` is the clip)
-  or `failed` (`error`). A `warning` on a completed clip means its length is
-  off the voice's: watch it before using it. Needs Clawnify Services (it runs
+  take_asset_ids, audio_asset_id, consent: true }` — or pass
+  `takes: [{ asset_id, start?, duration? }]` instead of `take_asset_ids` to trim
+  each take to exact sentence/word timings (in seconds) or slice multiple windows
+  from one master recording (optional `anchor_x` 0-1 for which part of a wide
+  take stays in the vertical frame, `max_seconds`, `name`). The takes are videos
+  the user recorded of themselves talking (with sound: the model refuses a silent
+  video), used in the order given; the voice is any MP3/WAV asset, usually from
+  `/api/speech` in their cloned voice. Generate the voice first when aligning
+  gestures to specific lines so you can size each take's `duration` from its
+  `words` timestamps. The app cuts the takes into one vertical track as long as
+  the voice, then fal.ai reshapes only the mouth, so the result is their real
+  face and movement saying the new words. **Prefer it to a presenter whenever
+  the user has takes**: it looks like them; a presenter invents the motion. Takes
+  shorter in total than the voice are refused before anything is spent (record a
+  longer take or split the script); it never loops or cuts the voice. It answers
+  202, `status: "editing"`; check `GET /api/lipsync/{id}` after about a minute,
+  then every 30 seconds, through `syncing` to `completed` (`asset_id` is the
+  clip) or `failed` (`error`). A `warning` on a completed clip means its length
+  is off the voice's: watch it before using it. Needs Clawnify Services (it runs
   on deployed apps).
 
 **Consent.** Send `consent: true` only when the person in the photo or the
