@@ -168,6 +168,22 @@ duration, notes }]`. A sound also carries `loudness` and `peak_at` (see Music an
 sound effects). `PATCH /api/assets/{id}` with `{ notes: "..." }` (or `null` to
 clear) attaches free-text notes to any asset — useful for tagging recorded takes
 with visual/gesture cues or marking older takes as archived.
+
+**Visual video analysis (indexing takes or inspecting clips):**
+`POST /api/assets/{id}/analyze` watches a video visually via Clawnify Services
+(uses org credits, no extra API keys, works on staged videos up to 30 min / 500 MB)
+and returns `202 { id, status: "analyzing" }`. Poll `GET /api/analyses/{id}`
+every ~15–30 seconds until `completed` or `failed`.
+- Default (`mode: "takes"`, `save_notes: true`): segments a recorded talking-head
+  take by visual look, hand gestures, facial expression, framing, and motion
+  energy (`low` / `medium` / `high`), returns structured `beats` with numeric
+  `start_seconds` / `end_seconds`, and writes a compact beat map into
+  `assets.notes` (preserving any leading `[tag]` markers). Pair those exact
+  timestamps with `POST /api/lipsync { takes: [{ asset_id, start, duration }] }`
+  so a single raw recording can be sliced directly without manual pre-cutting.
+- Ad-hoc question (`{ prompt: "When does the pricing modal open?", save_notes: false }`):
+  answers timing/visual questions on any screen recording or b-roll clip without
+  overwriting `assets.notes`. Optional `window: { start, end }` and `fps` (0.1–2).
 Use the exact `key` in `assets/<key>`. You can upload too: a multipart
 `POST /api/assets` with the file in the field `file` (and `duration` in seconds
 for a video or sound, when you know it), up to 30 MB. A bigger file goes as the

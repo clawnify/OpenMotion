@@ -160,3 +160,23 @@ CREATE TABLE IF NOT EXISTS brand (
   notes TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Video analysis: watches an uploaded video via Clawnify Services
+-- (/video/analyze) and extracts timestamped visual beats/notes or answers a
+-- prompt. status: analyzing -> completed | failed. See src/server/analyze.ts.
+CREATE TABLE IF NOT EXISTS analysis_jobs (
+  id TEXT PRIMARY KEY,
+  asset_id TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'takes',
+  prompt TEXT NOT NULL,
+  save_notes INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'analyzing',
+  service_job_id TEXT NOT NULL,
+  result TEXT,
+  notes_written TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_analysis_jobs_asset ON analysis_jobs(asset_id);
