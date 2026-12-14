@@ -65,6 +65,16 @@ import {
   type Take,
 } from "./lipsync";
 import {
+  TAKES_PROMPT,
+  TAKES_SCHEMA,
+  jobView as analysisJobView,
+  settle as settleAnalysis,
+  type AnalysisJob,
+  type AnalysisMode,
+  type PollOutcome as AnalysisPollOutcome,
+  type SettleIO as AnalysisIO,
+} from "./analyze";
+import {
   DEFAULT_MAX_SECONDS,
   HARD_MAX_SECONDS,
   IMAGE_TYPES,
@@ -1830,6 +1840,159 @@ app.get("/api/lipsync/:id", async (c) => {
   const row = await get<LipsyncJob>("SELECT * FROM lipsync_jobs WHERE id = ?", [c.req.param("id")]);
   if (!row) return c.json({ error: "Not found" }, 404);
   return c.json(await lookLipsync(row, c.env));
+});
+
+// ── video analysis ───────────────────────────────────────────────────
+
+const analyzeBody = z
+  .object({
+    mode: z.enum(["takes", "general"]).optional(),
+    prompt: z.string().min(1).max(20_000).optional(),
+    window: z
+      .object({
+        start: z.number().finite().min(0),
+        end: z.number().finite().positive(),
+      })
+      .strict()
+      .refine((w) => w.end > w.start, { message: "end must be greater than start" })
+      .optional(),
+    fps: z.number().finite().min(0.1).max(2).optional(),
+    save_notes: z.boolean().optional(),
+  })
+  .strict();
+
+function analysisIO(env: Bindings): AnalysisIO {
+  return {
+    async poll(serviceJobId): Promise<AnalysisPollOutcome> {
+      const r = await services<{ status: string; result?: unknown; detail?: string; error?: string }>(
+        env,
+        `/video/analyze/${encodeURIComponent(serviceJobId)}`,
+      );
+      if (r.status === "done") return { status: "done", result: r.result };
+      if (r.status === "failed") return { status: "failed", detail: r.detail ?? r.error ?? "Video analysis failed." };
+      return { status: "running" };
+    },
+    async existingNotes(assetId) {
+      const row = await get<{ notes: string | null }>("SELECT notes FROM assets WHERE id = ?", [assetId]);
+      return row?.notes ?? null;
+    },
+    async saveNotes(assetId, notes) {
+      await run("UPDATE assets SET notes = ? WHERE id = ?", [notes, assetId]);
+    },
+    async update(id, patch) {
+      const sets: string[] = [];
+      const args: unknown[] = [];
+      for (const [k, v] of Object.entries(patch)) {
+        sets.push(`${k} = ?`);
+        args.push(v);
+      }
+      if (!sets.length) return;
+      args.push(id);
+      await run(`UPDATE analysis_jobs SET ${sets.join(", ")}, updated_at = datetime('now') WHERE id = ?`, args);
+    },
+  };
+}
+
+async function lookAnalysis(row: AnalysisJob, env: Bindings) {
+  if (row.status === "completed" || row.status === "failed") return analysisJobView(row);
+  if (!env.CLAWNIFY_TOKEN) return analysisJobView(row);
+  let out;
+  try {
+    out = await settleAnalysis(row, analysisIO(env));
+  } catch (err) {
+    console.error(err);
+    return analysisJobView(row, "running");
+  }
+  if (out.status === row.status) return out;
+  const stored = await get<AnalysisJob>("SELECT * FROM analysis_jobs WHERE id = ?", [row.id]);
+  return stored ? analysisJobView(stored) : out;
+}
+
+// Watch a video asset visually via Clawnify Services (/video/analyze).
+// Default mode "takes" indexes gestures, expressions, framing, and motion energy
+// and writes a compact beat map into assets.notes (preserving leading [tags]).
+app.post("/api/assets/:id/analyze", async (c) => {
+  const rawBody = await c.req.json().catch(() => ({}));
+  const parsed = analyzeBody.safeParse(rawBody ?? {});
+  if (!parsed.success) return c.json({ error: "Invalid analysis request", problems: problems(parsed.error) }, 422);
+  const b = parsed.data;
+  if (!c.env.CLAWNIFY_TOKEN) {
+    return c.json({ error: "Video analysis needs Clawnify Services (missing CLAWNIFY_TOKEN). It runs on deployed apps." }, 503);
+  }
+
+  const asset = await get<Asset>("SELECT * FROM assets WHERE id = ?", [c.req.param("id")]);
+  if (!asset) return c.json({ error: "Not found" }, 404);
+  if (!asset.content_type.startsWith("video/")) return c.json({ error: `${asset.name} is not a video.` }, 422);
+  if (!(Number(asset.duration) > 0)) {
+    return c.json({ error: `${asset.name} has no known length. Upload it again from the editor, which measures it.` }, 422);
+  }
+
+  const mode: AnalysisMode = b.mode ?? (b.prompt ? "general" : "takes");
+  if (mode === "general" && !b.prompt) {
+    return c.json({ error: "prompt is required when mode is 'general'" }, 422);
+  }
+  const prompt = mode === "takes" ? (b.prompt ? `${TAKES_PROMPT}\n\nExtra focus: ${b.prompt}` : TAKES_PROMPT) : b.prompt!;
+  const saveNotes = b.save_notes ?? mode === "takes";
+
+  const startRemote = async (src: string) =>
+    services<{ job_id: string; status: string }>(c.env, "/video/analyze", {
+      source: src,
+      duration: Number(asset.duration),
+      prompt,
+      ...(mode === "takes" ? { schema: TAKES_SCHEMA } : {}),
+      ...(b.window ? { window: b.window } : {}),
+      ...(b.fps !== undefined ? { fps: b.fps } : { fps: 1 }),
+    });
+
+  let remote: { job_id: string; status: string };
+  try {
+    const src = await stagedSrc(c.env, asset);
+    try {
+      remote = await startRemote(src);
+    } catch (err) {
+      // Staged copy expired early at the service: clear cached pointer and re-stage once.
+      if (err instanceof ClawnifyServicesError && err.status === 404) {
+        await run("UPDATE assets SET service_key = NULL, service_key_expires_at = NULL WHERE id = ?", [asset.id]);
+        const freshSrc = await stagedSrc(c.env, asset);
+        remote = await startRemote(freshSrc);
+      } else {
+        throw err;
+      }
+    }
+  } catch (err) {
+    if (err instanceof ClawnifyServicesError) {
+      const status = err.status === 402 || err.status === 413 || err.status === 422 ? err.status : 502;
+      return c.json({ error: `Clawnify Services: ${err.message}` }, status);
+    }
+    throw err;
+  }
+
+  const id = crypto.randomUUID();
+  await run(
+    `INSERT INTO analysis_jobs (id, asset_id, mode, prompt, save_notes, service_job_id)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [id, asset.id, mode, prompt, saveNotes ? 1 : 0, remote.job_id],
+  );
+  const created = await get<AnalysisJob>("SELECT * FROM analysis_jobs WHERE id = ?", [id]);
+  return c.json(created ? analysisJobView(created, "running") : { id, status: "analyzing" }, 202);
+});
+
+app.get("/api/analyses", async (c) => {
+  const limit = Math.min(Math.max(Number(c.req.query("limit")) || 20, 1), 100);
+  const assetId = c.req.query("asset_id");
+  const rows = assetId
+    ? await query<AnalysisJob>(
+        "SELECT * FROM analysis_jobs WHERE asset_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+        [assetId, limit],
+      )
+    : await query<AnalysisJob>("SELECT * FROM analysis_jobs ORDER BY created_at DESC, id DESC LIMIT ?", [limit]);
+  return c.json(await Promise.all(rows.map((r) => lookAnalysis(r, c.env))));
+});
+
+app.get("/api/analyses/:id", async (c) => {
+  const row = await get<AnalysisJob>("SELECT * FROM analysis_jobs WHERE id = ?", [c.req.param("id")]);
+  if (!row) return c.json({ error: "Not found" }, 404);
+  return c.json(await lookAnalysis(row, c.env));
 });
 
 function problems(error: z.ZodError): string[] {
