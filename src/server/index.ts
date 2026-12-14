@@ -675,6 +675,8 @@ interface Asset {
   words?: string | null;
   /** Media length in seconds, probed at upload; null when unknown. */
   duration?: number | null;
+  /** Free-text notes about the asset (e.g. visual/gesture cues, or "archive"). */
+  notes?: string | null;
 }
 
 /** One asset as the API shows it: its words as a list. */
@@ -902,18 +904,29 @@ app.get("/api/assets/:id", async (c) => {
   return c.json(assetOut((await get<Asset>("SELECT * FROM assets WHERE id = ?", [row.id]))!));
 });
 
-// Backfill a probed duration onto a legacy asset (self-healing library).
+const assetPatchBody = z
+  .object({
+    duration: z.number().finite().positive().optional(),
+    notes: z.string().max(2000).nullable().optional(),
+  })
+  .strict();
+
+// Backfill a probed duration onto a legacy asset, or update its free-text notes.
 app.patch("/api/assets/:id", async (c) => {
-  const b = await c.req.json<{ duration?: number }>().catch(() => ({}) as { duration?: number });
-  if (typeof b.duration === "number" && Number.isFinite(b.duration) && b.duration > 0) {
-    await run("UPDATE assets SET duration = ? WHERE id = ? AND duration IS NULL", [
-      b.duration,
-      c.req.param("id"),
-    ]);
+  const parsed = assetPatchBody.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "Invalid asset update", problems: problems(parsed.error) }, 422);
+  const b = parsed.data;
+  const id = c.req.param("id");
+  const existing = await get<Asset>("SELECT * FROM assets WHERE id = ?", [id]);
+  if (!existing) return c.json({ error: "Not found" }, 404);
+  if (b.duration !== undefined) {
+    await run("UPDATE assets SET duration = ? WHERE id = ? AND duration IS NULL", [b.duration, id]);
   }
-  const row = await get<Asset>("SELECT * FROM assets WHERE id = ?", [c.req.param("id")]);
-  if (!row) return c.json({ error: "Not found" }, 404);
-  return c.json(assetOut(row));
+  if (b.notes !== undefined) {
+    const trimmed = b.notes === null ? null : b.notes.trim() || null;
+    await run("UPDATE assets SET notes = ? WHERE id = ?", [trimmed, id]);
+  }
+  return c.json(assetOut((await get<Asset>("SELECT * FROM assets WHERE id = ?", [id]))!));
 });
 
 app.delete("/api/assets/:id", async (c) => {
@@ -1545,10 +1558,22 @@ app.get("/api/presenters/:id", async (c) => {
 
 // ── lip sync ─────────────────────────────────────────────────────────
 
+const lipsyncTake = z
+  .object({
+    asset_id: z.string().min(1),
+    /** Offset into the take in seconds (default 0). */
+    start: z.number().finite().min(0).optional(),
+    /** Maximum seconds to use from this take (default: all usable footage from start). */
+    duration: z.number().finite().min(0.5).optional(),
+  })
+  .strict();
+
 const lipsyncBody = z
   .object({
     /** The person's own recorded takes (media-library videos, with sound), used in this order. */
-    take_asset_ids: z.array(z.string().min(1)).min(1).max(10),
+    take_asset_ids: z.array(z.string().min(1)).min(1).max(20).optional(),
+    /** Takes with optional per-take start offset and duration trims (in seconds), used in this order. */
+    takes: z.array(lipsyncTake).min(1).max(20).optional(),
     /** The new voice: a media-library MP3 or WAV, e.g. from POST /api/speech. */
     audio_asset_id: z.string().min(1),
     /** Which part of a wide take stays in the vertical frame: 0 left, 0.5 middle, 1 right. */
@@ -1559,7 +1584,10 @@ const lipsyncBody = z
     consent: z.literal(true, { errorMap: () => ({ message: "must be true: the person in the takes agreed to be lip-synced" }) }),
     name: z.string().min(1).max(200).optional(),
   })
-  .strict();
+  .strict()
+  .refine((b) => Boolean(b.take_asset_ids) !== Boolean(b.takes), {
+    message: "Provide either take_asset_ids or takes (not both).",
+  });
 
 /** A staged copy is reused while it has this long left; the edit reads it within minutes. */
 const STAGE_REUSE_MS = 2 * 60 * 60 * 1000;
@@ -1610,15 +1638,26 @@ app.post("/api/lipsync", async (c) => {
     return c.json({ error: "Lip sync needs Clawnify Services to cut the takes (missing CLAWNIFY_TOKEN). It runs on deployed apps." }, 503);
   }
 
-  const takes: Asset[] = [];
-  for (const id of b.take_asset_ids) {
-    const a = await get<Asset>("SELECT * FROM assets WHERE id = ?", [id]);
-    if (!a) return c.json({ error: `take_asset_ids: no such asset ${id}` }, 404);
-    if (!a.content_type.startsWith("video/")) return c.json({ error: `${a.name} is not a video.` }, 422);
-    if (!(Number(a.duration) > 0)) {
-      return c.json({ error: `${a.name} has no known length. Upload it again from the editor, which measures it.` }, 422);
+  const requestedTakes: Array<{ asset_id: string; start?: number; duration?: number }> =
+    b.takes ?? b.take_asset_ids!.map((asset_id) => ({ asset_id }));
+  const assetCache = new Map<string, Asset>();
+  const takes: Array<{ asset: Asset; start?: number; maxDuration?: number }> = [];
+  for (const reqTake of requestedTakes) {
+    let a = assetCache.get(reqTake.asset_id);
+    if (!a) {
+      const row = await get<Asset>("SELECT * FROM assets WHERE id = ?", [reqTake.asset_id]);
+      if (!row) {
+        const field = b.takes ? "takes" : "take_asset_ids";
+        return c.json({ error: `${field}: no such asset ${reqTake.asset_id}` }, 404);
+      }
+      if (!row.content_type.startsWith("video/")) return c.json({ error: `${row.name} is not a video.` }, 422);
+      if (!(Number(row.duration) > 0)) {
+        return c.json({ error: `${row.name} has no known length. Upload it again from the editor, which measures it.` }, 422);
+      }
+      a = row;
+      assetCache.set(reqTake.asset_id, row);
     }
-    takes.push(a);
+    takes.push({ asset: a, start: reqTake.start, maxDuration: reqTake.duration });
   }
   const audio = await get<Asset>("SELECT * FROM assets WHERE id = ?", [b.audio_asset_id]);
   if (!audio) return c.json({ error: "audio_asset_id: no such asset" }, 404);
@@ -1640,7 +1679,13 @@ app.post("/api/lipsync", async (c) => {
 
   // Everything that can refuse does so before anything is spent.
   const plan = planBase(
-    takes.map((t) => ({ id: t.id, name: t.name, duration: Number(t.duration) })),
+    takes.map((t) => ({
+      id: t.asset.id,
+      name: t.asset.name,
+      duration: Number(t.asset.duration),
+      trimStart: t.start,
+      maxDuration: t.maxDuration,
+    })),
     seconds,
   );
   if ("error" in plan) return c.json({ error: plan.error, audio_seconds: seconds }, 422);
@@ -1650,11 +1695,16 @@ app.post("/api/lipsync", async (c) => {
   let edit: { job_id: string };
   let voiceSrc: string;
   try {
-    const used = [...new Set(plan.pieces.map((p) => p.index))];
-    const srcs = new Map<number, string>();
-    for (const i of used) srcs.set(i, await stagedSrc(c.env, takes[i]));
+    const usedIds = [...new Set(plan.pieces.map((p) => takes[p.index].asset.id))];
+    const srcsById = new Map<string, string>();
+    for (const assetId of usedIds) srcsById.set(assetId, await stagedSrc(c.env, assetCache.get(assetId)!));
     voiceSrc = await stagedSrc(c.env, audio);
-    const staged: Take[] = takes.map((t, i) => ({ id: t.id, name: t.name, src: srcs.get(i) ?? "", duration: Number(t.duration) }));
+    const staged: Take[] = takes.map((t) => ({
+      id: t.asset.id,
+      name: t.asset.name,
+      src: srcsById.get(t.asset.id) ?? "",
+      duration: Number(t.asset.duration),
+    }));
     edit = await services<{ job_id: string }>(c.env, "/video/edit", {
       edl: baseEdl(staged, plan.pieces, b.anchor_x),
       async: true,
@@ -1675,7 +1725,7 @@ app.post("/api/lipsync", async (c) => {
     [
       id,
       b.name ?? audio.name.replace(/\.[^.]+$/, ""),
-      JSON.stringify(plan.pieces.map((p) => takes[p.index].id)),
+      JSON.stringify(plan.pieces.map((p) => takes[p.index].asset.id)),
       audio.id,
       seconds,
       lipsyncCostUsd(seconds),

@@ -56,7 +56,10 @@ CREATE TABLE IF NOT EXISTS assets (
   -- the file (shared/words.ts). Speech made here has them from the voice
   -- provider; recordings get them from POST /api/assets/:id/transcribe. Null:
   -- never transcribed; []: nobody speaks.
-  words TEXT
+  words TEXT,
+  -- Free-text notes about the asset (e.g. visual/gesture cues for a recorded
+  -- take, or "archive"). Editable via PATCH /api/assets/:id.
+  notes TEXT
 );
 
 -- Render jobs: one row per render. The file (MP4, or a transparent WebM or
