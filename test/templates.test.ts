@@ -102,8 +102,30 @@ test("a placeholder is found whatever is inside it, and a longer attribute name 
   assert.equal((await messages(base.replace(box, `<div data-placeholder-hint="x" ${style}>Demo recording</div>`))).length, 1);
 });
 
-test("a document with no closing > is checked in linear time", async () => {
-  const started = Date.now();
+test("a hostile document is checked in a single pass", async () => {
+  // No closing ">" at all: one scan, not one per "<div".
+  let started = Date.now();
   await lintComposition("<div ".repeat(40_000));
-  assert.ok(Date.now() - started < 2_000, `took ${Date.now() - started} ms`);
+  assert.ok(Date.now() - started < 2_000, `unclosed tags took ${Date.now() - started} ms`);
+
+  // Tens of thousands of boxes: the line of each is counted once, not from the
+  // top. HyperFrames' own lint is slow on a document this size, so compare with
+  // the same document without the attribute: the rule must add next to nothing.
+  const time = async (html: string) => {
+    started = Date.now();
+    const lint = await lintComposition(html);
+    return { ms: Date.now() - started, lint };
+  };
+  const plain = await time("<div>x</div>\n".repeat(20_000));
+  const boxes = await time("<div data-placeholder>x</div>\n".repeat(20_000));
+  assert.ok(boxes.ms < plain.ms + 1_500, `20000 boxes took ${boxes.ms} ms, the same document without them ${plain.ms} ms`);
+  assert.equal(boxes.lint!.warnings - plain.lint!.warnings, 20_000);
+  const ours = boxes.lint!.findings.filter((f) => f.code === "template_place_empty");
+  assert.deepEqual(ours.slice(0, 3).map((f) => f.line), [1, 2, 3]);
+});
+
+test("a tag with no inside does not borrow the text after it", async () => {
+  const html = '<div id="root" data-composition-id="x" data-start="0" data-duration="3" data-width="100" data-height="100"><img data-placeholder src="a.png"><div>Intro title</div></div>';
+  const messages = (await lintComposition(html))!.findings.filter((f) => f.code === "template_place_empty").map((f) => f.message);
+  assert.deepEqual(messages, ["A place is still empty: its placeholder box would be in the exported video."]);
 });

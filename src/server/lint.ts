@@ -112,23 +112,39 @@ function brandFindings(html: string, brand: Brand | null | undefined): Hyperfram
  *
  * Any element carrying the attribute counts, whatever is inside it. The tag
  * match stops at the next "<" or ">", so a document with no closing ">" is
- * scanned once, not once per "<div".
+ * scanned once, not once per "<div", and lines are counted as the matches go,
+ * not from the top for each. Limits, taken so the scan stays a single pass: a
+ * ">" inside a quoted attribute value before data-placeholder hides the box
+ * (a missed warning), and a box inside a comment or a script string is still
+ * reported (a spurious one).
  */
+const PLACEHOLDER = /<([a-z][a-z0-9]*)\b[^<>]*\sdata-placeholder(?=[\s=>/])[^<>]*>/gi;
+const VOID_TAG = /^(?:area|base|br|col|embed|hr|img|input|link|meta|source|track|wbr)$/i;
+
 function emptyPlaceFindings(html: string): HyperframeLintFinding[] {
-  return Array.from(html.matchAll(/<([a-z][a-z0-9]*)\b[^<>]*\sdata-placeholder(?=[\s=>/])[^<>]*>/gi), (m): HyperframeLintFinding => {
-    // The place's name is the text in the box, as far as its closing tag.
-    const from = m.index + m[0].length;
-    const inside = html.slice(from, from + 400);
-    const close = inside.search(new RegExp(`</${m[1]}\\s*>`, "i"));
-    const label = (close < 0 ? inside : inside.slice(0, close)).replace(/<[^<>]*>/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
-    return {
+  const found: HyperframeLintFinding[] = [];
+  let line = 1;
+  let counted = 0;
+  for (const m of html.matchAll(PLACEHOLDER)) {
+    line += html.slice(counted, m.index).split("\n").length - 1;
+    counted = m.index;
+    // The place's name is the text in the box, as far as its closing tag. A
+    // tag with no inside (void, self-closed) has none.
+    let label = "";
+    if (!VOID_TAG.test(m[1]) && !m[0].endsWith("/>")) {
+      const inside = html.slice(m.index + m[0].length, m.index + m[0].length + 400);
+      const close = inside.search(new RegExp(`</${m[1]}\\s*>`, "i"));
+      label = (close < 0 ? inside : inside.slice(0, close)).replace(/<[^<>]*>/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
+    }
+    found.push({
       severity: "warning",
       code: "template_place_empty",
       message: `${label ? `The "${label}" place` : "A place"} is still empty: its placeholder box would be in the exported video.`,
       fixHint: "Put a clip inside the place's pane (the data-slot container) and delete the data-placeholder box. To leave the place empty, delete the box.",
-      line: html.slice(0, m.index).split("\n").length,
-    };
-  });
+      line,
+    });
+  }
+  return found;
 }
 
 /** null when there is nothing to lint, or the linter itself failed: a lint
