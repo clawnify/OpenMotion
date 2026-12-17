@@ -1139,9 +1139,15 @@ app.post("/api/renders", async (c) => {
     });
     await run("UPDATE render_jobs SET service_job_id = ? WHERE id = ?", [serviceJobId, jobId]);
   } catch (err) {
+    // startRender already staged a stale copy again. A staged file the service
+    // still cannot find is named, where its own message does not say which.
+    const gone = err instanceof ClawnifyServicesError && err.code === "staged_file_missing" ? err.body?.path : undefined;
+    const message = typeof gone === "string" && gone
+      ? `The render service is missing its copy of ${gone}. Try exporting again.`
+      : String(err instanceof Error ? err.message : err);
     await run(
       "UPDATE render_jobs SET status = 'failed', error = ?, updated_at = datetime('now') WHERE id = ?",
-      [String(err instanceof Error ? err.message : err).slice(0, 1000), jobId],
+      [message.slice(0, 1000), jobId],
     );
   }
 
