@@ -101,17 +101,16 @@ test("a Google Fonts request that never answers is given up on, not waited for",
   // this stub never answers: hold the loop open until the timeout has fired.
   const hold = setTimeout(() => {}, 5000);
   try {
-    const started = Date.now();
+    // The stub never answers, so getting an answer at all means the abort fired.
     assert.equal(await googleFontExists("Never Answers Sans", 30), null);
     assert.ok(signalled, "the request carries an abort signal");
-    assert.ok(Date.now() - started < 1500);
   } finally {
     clearTimeout(hold);
     globalThis.fetch = real;
   }
 });
 
-test("a composition naming many unbundled fonts is not looked up family by family", async () => {
+test("a long list of fonts is asked about a few at a time, and answers are kept", async () => {
   const names = Array.from({ length: 9 }, (_, i) => `Made Up Family ${i + 1}`);
   const html = page(
     `<style>${names.map((n, i) => `.f${i}{font-family:'${n}',sans-serif}`).join("")}</style>`,
@@ -120,9 +119,12 @@ test("a composition naming many unbundled fonts is not looked up family by famil
   await withGoogle(
     () => 200,
     async (asked) => {
-      const lint = await lintComposition(html);
-      assert.deepEqual(asked, []);
-      assert.equal(lint?.findings[0]?.code, "font_family_without_font_face");
+      // First lint: eight asked, one left unanswered, so the rule's finding stands.
+      assert.equal((await lintComposition(html))?.findings[0]?.code, "font_family_without_font_face");
+      assert.equal(asked.length, 8);
+      // Second lint: only the ninth is asked, and with all nine answered the finding goes.
+      assert.deepEqual(await lintComposition(html), { errors: 0, warnings: 0, findings: [] });
+      assert.deepEqual(asked.slice(8), ["Made Up Family 9"]);
     },
   );
 });

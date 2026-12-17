@@ -17,6 +17,11 @@ const known = new Map<string, boolean>();
  */
 export const LOOKUP_MS = 2000;
 
+/** The answer already known for a family, if any: free, no request. */
+export function cachedFontAnswer(family: string): boolean | undefined {
+  return known.get(family);
+}
+
 /** true or false from Google; null when it could not be reached in time. */
 export async function googleFontExists(family: string, timeoutMs = LOOKUP_MS): Promise<boolean | null> {
   const cached = known.get(family);

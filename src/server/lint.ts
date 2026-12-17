@@ -13,7 +13,7 @@
 
 import type { HyperframeLintFinding } from "@hyperframes/lint/browser";
 import { fontFamiliesIn, genericFirstFonts, offBrandColors, paletteText, type Brand } from "../shared/brand.ts";
-import { googleFontExists } from "./google-fonts.ts";
+import { cachedFontAnswer, googleFontExists } from "./google-fonts.ts";
 
 export interface LintFinding {
   severity: "error" | "warning";
@@ -105,7 +105,7 @@ function brandFindings(html: string, brand: Brand | null | undefined): Hyperfram
   }));
 }
 
-/** Names looked up on Google per lint: one request each, on every read and save. */
+/** New requests to Google per lint: one per name not yet answered, on every read and save. */
 const MAX_LOOKUPS = 8;
 
 /**
@@ -123,9 +123,11 @@ async function withoutGoogleFonts(html: string, f: HyperframeLintFinding): Promi
   // The rule lowercases the names; Google answers only to the name as written.
   const asWritten = new Map(fontFamiliesIn(html).map((n) => [n.toLowerCase(), n]));
   const names = listed.split(", ").map((n) => asWritten.get(n) ?? n);
-  // Past a handful the rule's own finding stands, as when Google cannot be asked.
-  if (names.length > MAX_LOOKUPS) return f;
-  const answers = await Promise.all(names.map((n) => googleFontExists(n)));
+  // Names already answered cost nothing; a handful of new ones are asked. The
+  // rest stay unanswered, so the rule's finding stands for now, as when Google
+  // cannot be asked, and a later lint asks the next handful.
+  let budget = MAX_LOOKUPS;
+  const answers = await Promise.all(names.map((n) => cachedFontAnswer(n) ?? (budget-- > 0 ? googleFontExists(n) : null)));
   if (answers.includes(null)) return f;
   const missing = names.filter((_, i) => !answers[i]);
   if (!missing.length) return null;
