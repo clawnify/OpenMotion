@@ -59,14 +59,20 @@ const KEY_CHAR = /[a-zA-Z0-9._/-]/;
 /**
  * Whether the HTML uses this asset: `assets/<key>` with the name ending where
  * the key does. `assets/a.mp4.bak` and `assets/renders/1.mp4` are not a use of
- * `a.mp4` or `renders/1`, but `assets/a.mp4?v=2` and `url(assets/a.mp4)` are.
+ * `a.mp4` or `renders/1`, but `assets/a.mp4?v=2`, `url(assets/a.mp4)` and
+ * "see assets/a.mp4." are.
  * A key is matched as written, not through a character class, so a file whose
  * stored name holds something unusual is still found.
  */
 export function usesAsset(html: string, key: string): boolean {
   const needle = `assets/${key}`;
   for (let i = html.indexOf(needle); i >= 0; i = html.indexOf(needle, i + 1)) {
-    const next = html[i + needle.length];
+    // A full stop after the name ends a sentence, not the file name: skip it
+    // before looking, since leaving a used file out costs a video its clip and
+    // sending an unused one costs an upload.
+    let end = i + needle.length;
+    while (html[end] === ".") end++;
+    const next = html[end];
     if (next === undefined || !KEY_CHAR.test(next)) return true;
   }
   return false;
@@ -154,7 +160,11 @@ export async function startRender(io: RenderIO, args: RenderArgs, now = Date.now
       if (!(err instanceof ClawnifyServicesError) || !kept.size) throw err;
       const gone = err.code === "staged_file_missing";
       if (!gone && err.code !== "forbidden_source") throw err;
-      const named = typeof err.body?.path === "string" ? err.body.path : null;
+      // The file the service names, if it is one in this manifest. A name that
+      // is not (a contract that moved) is treated as no name, so every kept copy
+      // is refreshed, as before names existed, and never a failure on every export.
+      const said = err.body?.path;
+      const named = typeof said === "string" && manifest.some((entry) => entry.path === said) ? said : null;
       if (named && !kept.has(named)) throw err;
       // The service names the first copy it cannot use: stage that one again, not
       // the whole manifest (a big clip is a big upload). A changed token outdates

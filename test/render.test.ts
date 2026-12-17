@@ -18,7 +18,6 @@ function asset(over: Partial<RenderAsset> = {}): RenderAsset {
   };
 }
 
-/** A fake world. `refuse` lists service error codes for the first start calls, in order. */
 /** `refuse`: what the service answers to the first start calls, in order: an error code, or [code, the path it names]. */
 function world(refuse: (string | [string, string])[] = []) {
   const calls: string[] = [];
@@ -148,6 +147,9 @@ test("an asset is used when the HTML names it whole", () => {
   assert.equal(usesAsset('<i src="assets/a.mp4.bak"><b src="assets/a.mp4">', "a.mp4"), true);
   // A key with something unusual in it is matched as written.
   assert.equal(usesAsset('<video src="assets/my clip.mp4">', "my clip.mp4"), true);
+  // A full stop after the name ends a sentence, not the file name.
+  assert.equal(usesAsset("<!-- uses assets/a.mp4. -->", "a.mp4"), true);
+  assert.equal(usesAsset("<!-- uses assets/a.mp4.. -->", "a.mp4"), true);
 });
 
 test("20 files fit; one more fails before anything is staged or read", async () => {
@@ -180,6 +182,13 @@ test("two expired copies are both staged again, one refusal each", async () => {
   assert.deepEqual(w.calls.filter((c) => c.startsWith("stage ")), ["stage a.mp4", "stage c.mp4"]);
   assert.equal(w.started.length, 3);
   assert.deepEqual(w.started[2].map((a) => (a as { src: string }).src), ["file:stage/tok/1.mp4", "file:stage/tok/b.mp4", "file:stage/tok/2.mp4"]);
+});
+
+test("a name the service gives that is not in the manifest refreshes every kept copy, never a failure", async () => {
+  const w = world([["staged_file_missing", "stage/tok/a.mp4"]]);
+  await startRender(w.io, args([kept("a.mp4"), kept("b.mp4")], ["a.mp4", "b.mp4"]), NOW);
+  assert.deepEqual(w.calls.filter((c) => c.startsWith("stage ")), ["stage a.mp4", "stage b.mp4"]);
+  assert.equal(w.started.length, 2);
 });
 
 test("a changed token refreshes every kept copy, and a copy just uploaded is not retried", async () => {
