@@ -106,7 +106,7 @@ function brandFindings(html: string, brand: Brand | null | undefined): Hyperfram
 }
 
 /** New requests to Google per lint: one per name not yet answered, on every read and save. */
-const MAX_LOOKUPS = 8;
+const MAX_LOOKUPS = 20;
 
 /**
  * font_family_without_font_face says a family that is not bundled with the

@@ -111,7 +111,7 @@ test("a Google Fonts request that never answers is given up on, not waited for",
 });
 
 test("a long list of fonts is asked about a few at a time, and answers are kept", async () => {
-  const names = Array.from({ length: 9 }, (_, i) => `Made Up Family ${i + 1}`);
+  const names = Array.from({ length: 21 }, (_, i) => `Made Up Family ${i + 1}`);
   const html = page(
     `<style>${names.map((n, i) => `.f${i}{font-family:'${n}',sans-serif}`).join("")}</style>`,
     `<p id="a" class="clip f0" data-start="0" data-duration="3" data-track-index="0" style="color:#fff">x</p>`,
@@ -119,12 +119,12 @@ test("a long list of fonts is asked about a few at a time, and answers are kept"
   await withGoogle(
     () => 200,
     async (asked) => {
-      // First lint: eight asked, one left unanswered, so the rule's finding stands.
+      // First lint: twenty asked, one left unanswered, so the rule's finding stands.
       assert.equal((await lintComposition(html))?.findings[0]?.code, "font_family_without_font_face");
-      assert.equal(asked.length, 8);
-      // Second lint: only the ninth is asked, and with all nine answered the finding goes.
+      assert.equal(asked.length, 20);
+      // Second lint: only the last is asked, and with all 21 answered the finding goes.
       assert.deepEqual(await lintComposition(html), { errors: 0, warnings: 0, findings: [] });
-      assert.deepEqual(asked.slice(8), ["Made Up Family 9"]);
+      assert.deepEqual(asked.slice(20), ["Made Up Family 21"]);
     },
   );
 });
