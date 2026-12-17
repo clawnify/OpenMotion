@@ -25,7 +25,7 @@ import { startRender, type RenderAsset, type RenderIO } from "./render";
 import { settle, type RenderJob, type SettleIO } from "./exports";
 import { EXPORT_FORMATS, exportFormatOf } from "../shared/export-format";
 import { graphicOriginOf, graphicStarterHtml, storedOrigin } from "../shared/graphic";
-import { TEMPLATES, templateHtml, templateOf } from "../shared/templates";
+import { PLACEHOLDER_CSS, TEMPLATES, templateHtml, templateOf } from "../shared/templates";
 import { compositionLength, withLength } from "../shared/length";
 import { type Word, groupWords, parseWords } from "../shared/words";
 import { lintComposition } from "./lint";
@@ -2026,6 +2026,10 @@ function lower8(): string {
  * `guideUrl`: a graphic's guide frame (shared/graphic.ts), drawn behind the
  * canvas at its size. It sits outside the composition, so a render never
  * includes it.
+ *
+ * The empty places of a template (shared/templates.ts) are drawn here too, by
+ * a style in the head: an empty `data-placeholder` element is all the document
+ * holds, so a render shows nothing there.
  */
 function previewDoc(html: string, guideUrl: string | null = null): string {
   // Master-clock harness: one playhead drives every GSAP timeline so the editor's
@@ -2172,6 +2176,7 @@ function previewDoc(html: string, guideUrl: string | null = null): string {
 ${fonts}
 <style>html,body{margin:0;padding:0;background:#000;overflow:hidden}</style>
 <style id="om-unfitted">body > [data-composition-id]{opacity:0}</style>
+<style id="om-places">${PLACEHOLDER_CSS}</style>
 </head><body>
 ${guideUrl ? `<img id="om-guide" src="${guideUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}" alt="" style="position:absolute;left:0;top:0;transform-origin:top left;object-fit:cover;pointer-events:none" />` : ""}
 ${rewritten}
