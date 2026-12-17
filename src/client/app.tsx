@@ -11,6 +11,7 @@ import {
   useHostNavigate,
 } from "@clawnify/app/client";
 import { starterHtml } from "./starter";
+import { TEMPLATES, type Template } from "../shared/templates";
 import { EXPORT_FORMATS, type ExportFormat } from "../shared/export-format";
 import { returnPath, type GraphicOrigin } from "../shared/graphic";
 import { FORMATS, formatOf, frameOf, ratioLabel, withFrame } from "../shared/format";
@@ -45,6 +46,8 @@ import {
   Download,
   Palette,
   CornerDownLeft,
+  PictureInPicture2,
+  Rows2,
 } from "lucide-react";
 import {
   Command,
@@ -270,6 +273,19 @@ function Gallery({ navigate }: { navigate: (to: string) => void }) {
     }
   }
 
+  // A template starts with its layout set and its places empty. The AI, when
+  // there is one, is handed the rest as a draft for the user to finish.
+  async function newFromTemplate(t: Template) {
+    setCreating(true);
+    try {
+      const c = await api.send<Composition>("POST", "/api/compositions", { template: t.id });
+      navigate(`/${c.id}`);
+      if (hasChat) openChat(`In the OpenMotion video "${c.name}", a template with empty places for a demo recording and for me: `);
+    } finally {
+      setCreating(false);
+    }
+  }
+
   return (
     <main className="flex-1 overflow-y-auto">
       <div className="max-w-6xl mx-auto px-6 py-8">
@@ -293,7 +309,7 @@ function Gallery({ navigate }: { navigate: (to: string) => void }) {
               Brand
             </button>
             {comps && comps.length > 0 && (
-              <ShapeMenu align="end" onPick={newVideo}>
+              <ShapeMenu align="end" onPick={newVideo} onTemplate={newFromTemplate}>
                 <button disabled={creating} className={`${hasChat ? btnSecondary : btnPrimary} shrink-0`}>
                   {creating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
                   New video
@@ -328,7 +344,7 @@ function Gallery({ navigate }: { navigate: (to: string) => void }) {
                 : "Start from a working title card and change the words."
             }
             action={
-              <ShapeMenu onPick={newVideo}>
+              <ShapeMenu onPick={newVideo} onTemplate={newFromTemplate}>
                 <button disabled={creating} className={hasChat ? btnSecondary : btnPrimary}>
                   <Plus className="w-4 h-4" /> New video
                 </button>
@@ -376,11 +392,14 @@ function ShapeMenu({
   align,
   chosen,
   onPick,
+  onTemplate,
   children,
 }: {
   align?: "start" | "end";
   chosen?: string;
   onPick: (shape: Shape) => void;
+  /** Also list the templates; picking one calls this. */
+  onTemplate?: (template: Template) => void;
   children: React.ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -407,6 +426,28 @@ function ShapeMenu({
               <Check className={`w-4 h-4 shrink-0 ${o.id === chosen ? "" : "invisible"}`} aria-hidden />
             </CommandItem>
           ))}
+          {onTemplate && (
+            <CommandGroup heading="Templates">
+              {TEMPLATES.map((t) => (
+                <CommandItem
+                  key={t.id}
+                  value={t.id}
+                  onSelect={() => {
+                    setOpen(false);
+                    onTemplate(t);
+                  }}
+                >
+                  <span className="w-5 h-5 shrink-0 grid place-items-center text-muted" aria-hidden>
+                    {t.id === "avatar-demo-split" ? <Rows2 className="w-4 h-4" /> : <PictureInPicture2 className="w-4 h-4" />}
+                  </span>
+                  <span className="flex-1 min-w-0">
+                    <span className="block truncate">{t.name}</span>
+                    <span className="block truncate text-fine text-faint">{t.hint}</span>
+                  </span>
+                </CommandItem>
+              ))}
+            </CommandGroup>
+          )}
         </Command>
       </PopoverContent>
     </Popover>

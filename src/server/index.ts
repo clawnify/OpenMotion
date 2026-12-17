@@ -25,6 +25,7 @@ import { startRender, type RenderAsset, type RenderIO } from "./render";
 import { settle, type RenderJob, type SettleIO } from "./exports";
 import { EXPORT_FORMATS, exportFormatOf } from "../shared/export-format";
 import { graphicOriginOf, graphicStarterHtml, storedOrigin } from "../shared/graphic";
+import { TEMPLATES, templateHtml, templateOf } from "../shared/templates";
 import { compositionLength, withLength } from "../shared/length";
 import { type Word, groupWords, parseWords } from "../shared/words";
 import { lintComposition } from "./lint";
@@ -170,10 +171,11 @@ const GUIDE_EXT: Record<string, string> = { "image/jpeg": "jpg", "image/png": "p
 /** The frame rates the render service takes; a graphic for a 25 fps cut renders at the nearest, 24. */
 const RENDER_FPS = [24, 30, 60];
 
-// A video, or with width/height/duration a graphic for another app's footage:
-// a transparent canvas of that size, optionally with a guide frame and an
-// origin to send it back to (shared/graphic.ts). OpenVideo calls this through
-// the platform's app proxy.
+// A video, or with `template` one that starts with its layout set and its
+// places empty (shared/templates.ts), or with width/height/duration a graphic
+// for another app's footage: a transparent canvas of that size, optionally
+// with a guide frame and an origin to send it back to (shared/graphic.ts).
+// OpenVideo calls this through the platform's app proxy.
 app.post("/api/compositions", async (c) => {
   const b = await c.req.json<
     Partial<Pick<Composition, "name" | "description" | "html" | "fps">> & {
@@ -182,9 +184,18 @@ app.post("/api/compositions", async (c) => {
       duration?: number;
       guide?: string;
       origin?: unknown;
+      template?: string;
     }
   >();
-  if (!b.name?.trim()) return c.json({ error: "name is required" }, 400);
+  const template = b.template === undefined ? undefined : templateOf(b.template);
+  if (b.template !== undefined) {
+    if (!template) return c.json({ error: `template must be one of: ${TEMPLATES.map((t) => t.id).join(", ")}` }, 400);
+    if (b.html || b.width !== undefined || b.height !== undefined || b.duration !== undefined) {
+      return c.json({ error: "a template sets its own HTML and size: send template alone, then change the video it makes" }, 400);
+    }
+  }
+  const name = b.name?.trim() || template?.name;
+  if (!name) return c.json({ error: "name is required" }, 400);
 
   let origin = null;
   if (b.origin !== undefined) {
@@ -194,7 +205,7 @@ app.post("/api/compositions", async (c) => {
     }
   }
 
-  let html = b.html ?? "";
+  let html = template ? templateHtml(template, await loadBrand()) : (b.html ?? "");
   let fps = b.fps ?? 30;
   const sized = b.width !== undefined || b.height !== undefined || b.duration !== undefined;
   if (sized) {
@@ -228,7 +239,7 @@ app.post("/api/compositions", async (c) => {
 
   await run(
     "INSERT INTO compositions (id, name, description, html, fps, guide_key, origin) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    [id, b.name.trim(), b.description ?? "", html, fps, guideKey, origin ? JSON.stringify(origin) : null],
+    [id, name, b.description ?? "", html, fps, guideKey, origin ? JSON.stringify(origin) : null],
   );
   const row = await get<Composition>("SELECT * FROM compositions WHERE id = ?", [id]);
   return c.json(row && (await withLint(row)), 201);

@@ -15,6 +15,7 @@ Agents are already good at writing motion graphics as code. Where it gets hard i
 ## Features
 
 - **Describe a video**: inside Clawnify, write what you want (what it is for, how long, vertical or landscape) and your AI agent builds it. **Ask AI** in the editor changes the video on screen, and the preview updates in place.
+- **Templates**: start from a layout with its places empty, in **New video > Templates**: the demo above and you below, or you in a circle over the demo. Fill them with your own clips, as many as the video needs, or ask the AI to.
 - **Timeline editor**: drag a clip to move it or onto another track, drag its edges to trim it, zoom in to the frame, and undo anything (Cmd/Ctrl-Z). Clips snap to the playhead and to each other, and every change is written back to the composition's timing attributes.
 - **Catches what would render wrong**: every save runs HyperFrames' own linter, so a title a GSAP tween knocks off centre or a timeline that never plays shows up as an issue with its fix before you export, and **Ask AI to fix** hands the list to your agent.
 - **Your brand, set once**: save your colours (background, text, accent, secondary), a heading and a body font (any Google Fonts family) and your logo on the Brand page. New videos start in it, your agent writes every video in it, and a colour outside it shows up as an issue.

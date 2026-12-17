@@ -28,6 +28,10 @@ The app opens the chat with a draft the user sends:
   only if they asked for a file (see Exporting). If the brief names a link to
   a web app and asks for a demo, walkthrough or screen recording of it, follow
   "Product demos of a web app".
+- From a template: `In the OpenMotion video "<name>", a template with empty
+  places for a demo recording and for me: …`. The video is already made and
+  open, and its places are empty. Fill them as "Templates" says; do not make
+  another video.
 - From the editor: `In the OpenMotion video "<name>": …`, sometimes naming a
   clip and its start time. The chat context carries the open video as a record
   of type `composition` with its `id`. Change that composition with
@@ -220,6 +224,51 @@ from its own beginning within that window, and scrubbing seeks it frame for
 frame, so the preview shows the frame the render will. Give a video clip a
 `data-duration` (shorter trims it, longer holds its last frame) so it counts
 toward the composition's length.
+
+## Templates
+
+A template is a video that starts with its **layout set and its places
+empty**: the shape, where things go, nothing in them. The user starts one from
+**New video > Templates**; you make one with `POST /api/compositions
+{ "template": "<id>" }` (a `name` is optional: it defaults to the template's).
+Then you fill it, with as many clips as the video needs: one, or several in a
+row, a voice, captions, music. A template is a start, not a form: change
+anything.
+
+| id | Shape | Layout |
+|---|---|---|
+| `avatar-demo-split` | 1080x1920 | The demo in the top half, the person in the bottom half. |
+| `avatar-demo-circle` | 1080x1920 | The demo full frame, the person in a ringed circle at the bottom right. |
+
+Each place is a **pane**: a `data-slot` container that sets the size and the
+crop (`demo`, `avatar`), with a placeholder in it (`data-placeholder`, the
+dashed box saying what goes there). To fill a place:
+
+1. Delete the pane's placeholder.
+2. Put the clips **inside the pane**, each `position:absolute;inset:0;width:100%;
+   height:100%;object-fit:cover` (`contain` shows a landscape recording whole),
+   with its own `data-start`, `data-duration` and a `data-track-index` shared
+   by clips that follow each other. A pane crops every clip in it: the halves
+   of a split, the circle. Several clips in a row are several `<video>`
+   elements with consecutive `data-start`s.
+3. A person's video is a muted `<video>` plus an `<audio>` of the same file
+   (see Embedding the user's media): the sound is theirs. A demo recording
+   stays muted.
+4. Set the root's `data-duration` to the video's length (a template starts at
+   10 s). A clip's `data-duration` longer than its file holds the file's last
+   frame, shorter trims it. A place left unfilled shows its placeholder in an
+   export, so fill it or delete it.
+5. Captions go over the seam of a split, or above the circle, from
+   `GET /api/assets/{voice}/captions` (see Captions from the voice). Keep them
+   out of the person's face.
+
+Set a person's crop with `object-position` (`50% 50%` centres a face that
+sits mid-frame). If the person's voice or face is AI-made, show it on screen
+(see Voiceovers and presenters, "Say it is generated"). A template adds no
+label, chip or caption of its own.
+
+The pane's size is percent for a split, so a changed format keeps it split;
+the circle is pixels, so size it again after a change of format.
 
 ## Voiceovers and presenters (generated)
 
@@ -615,7 +664,7 @@ captions only to a demo you will not rebuild.
 |--------|------|---------|
 | GET  | `/api/compositions` | List compositions |
 | GET  | `/api/compositions/{id}` | Get one (includes `html` and `lint`) |
-| POST | `/api/compositions` | Create `{ name, description?, html?, fps? }`, or a graphic with `width, height, duration, guide?, origin?` (see Graphics for another app) → the row with `lint` |
+| POST | `/api/compositions` | Create `{ name, description?, html?, fps? }`, or from a template `{ template, name? }` (see Templates), or a graphic with `width, height, duration, guide?, origin?` (see Graphics for another app) → the row with `lint` |
 | POST | `/api/demos/outline` | A page's screenshot and visible controls, after optional steps (plan a demo) |
 | POST | `/api/demos` | Make a product demo of a link, or refresh one (`composition_id`) |
 | POST | `/api/compositions/screen-demo` | Build a product demo from stills you already have |
