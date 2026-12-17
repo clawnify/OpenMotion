@@ -104,6 +104,9 @@ function brandFindings(html: string, brand: Brand | null | undefined): Hyperfram
   }));
 }
 
+const PLACEHOLDER = /<([a-z][a-z0-9]*)\b[^<>]*\sdata-placeholder(?=[\s=>/])[^<>]*>/gi;
+const VOID_TAG = /^(?:area|base|br|col|embed|hr|img|input|link|meta|source|track|wbr)$/i;
+
 /**
  * The app's rule for a template (shared/templates.ts): a place still holding
  * its placeholder. The box is real HTML, so it would be drawn into the exported
@@ -118,9 +121,6 @@ function brandFindings(html: string, brand: Brand | null | undefined): Hyperfram
  * (a missed warning), and a box inside a comment or a script string is still
  * reported (a spurious one).
  */
-const PLACEHOLDER = /<([a-z][a-z0-9]*)\b[^<>]*\sdata-placeholder(?=[\s=>/])[^<>]*>/gi;
-const VOID_TAG = /^(?:area|base|br|col|embed|hr|img|input|link|meta|source|track|wbr)$/i;
-
 function emptyPlaceFindings(html: string): HyperframeLintFinding[] {
   const found: HyperframeLintFinding[] = [];
   let line = 1;
@@ -129,12 +129,13 @@ function emptyPlaceFindings(html: string): HyperframeLintFinding[] {
     line += html.slice(counted, m.index).split("\n").length - 1;
     counted = m.index;
     // The place's name is the text in the box, as far as its closing tag. A
-    // tag with no inside (void, self-closed) has none.
+    // tag with no inside (void, self-closed), or whose closing tag is not close
+    // by, has none: the text after it is somebody else's.
     let label = "";
     if (!VOID_TAG.test(m[1]) && !m[0].endsWith("/>")) {
       const inside = html.slice(m.index + m[0].length, m.index + m[0].length + 400);
       const close = inside.search(new RegExp(`</${m[1]}\\s*>`, "i"));
-      label = (close < 0 ? inside : inside.slice(0, close)).replace(/<[^<>]*>/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
+      label = (close < 0 ? "" : inside.slice(0, close)).replace(/<[^<>]*>/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
     }
     found.push({
       severity: "warning",

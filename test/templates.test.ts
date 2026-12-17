@@ -128,4 +128,9 @@ test("a tag with no inside does not borrow the text after it", async () => {
   const html = '<div id="root" data-composition-id="x" data-start="0" data-duration="3" data-width="100" data-height="100"><img data-placeholder src="a.png"><div>Intro title</div></div>';
   const messages = (await lintComposition(html))!.findings.filter((f) => f.code === "template_place_empty").map((f) => f.message);
   assert.deepEqual(messages, ["A place is still empty: its placeholder box would be in the exported video."]);
+
+  // And no closing tag near: the text that follows is not its name.
+  const unclosed = '<div id="root" data-composition-id="x" data-start="0" data-duration="3" data-width="100" data-height="100"><div data-placeholder><p>Intro title</p>';
+  const far = (await lintComposition(unclosed))!.findings.find((f) => f.code === "template_place_empty");
+  assert.match(far!.message, /^A place is still empty/);
 });
