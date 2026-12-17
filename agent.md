@@ -166,6 +166,8 @@ the assets your HTML actually references — you don't attach them manually.
 Images, video and sound of any size the library took are fine: the app hands
 them to the render service once and reuses that copy for about 30 days. Other
 files (an SVG, a font) go with each export and must stay under 20 MB together.
+An export takes up to 20 distinct files, and one that is gone from the library
+fails the export with its name: upload it again, or take it out of the HTML.
 
 To list what's available: `GET /api/assets` → `[{ id, key, name, content_type,
 duration, notes }]`. A sound also carries `loudness` and `peak_at` (see Music and

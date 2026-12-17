@@ -47,6 +47,37 @@ export function stageable(contentType: string): boolean {
   return STAGEABLE.has(contentType.split(";")[0].trim().toLowerCase());
 }
 
+// The render service takes at most this many assets in one job
+// (MAX_ASSETS in apps/services/src/video.ts). Said here, before any upload is
+// staged, so a video over it fails at once and in the user's words.
+export const MAX_ASSETS = 20;
+
+// What can be in a stored key: makeKey (uploads.ts) and the generated keys use
+// these, and an older upload may add others.
+const KEY_CHAR = /[a-zA-Z0-9._/-]/;
+
+/**
+ * Whether the HTML uses this asset: `assets/<key>` with the name ending where
+ * the key does. `assets/a.mp4.bak` and `assets/renders/1.mp4` are not a use of
+ * `a.mp4` or `renders/1`, but `assets/a.mp4?v=2`, `url(assets/a.mp4)` and
+ * "see assets/a.mp4." are.
+ * A key is matched as written, not through a character class, so a file whose
+ * stored name holds something unusual is still found.
+ */
+export function usesAsset(html: string, key: string): boolean {
+  const needle = `assets/${key}`;
+  for (let i = html.indexOf(needle); i >= 0; i = html.indexOf(needle, i + 1)) {
+    // A full stop after the name ends a sentence, not the file name: skip it
+    // before looking, since leaving a used file out costs a video its clip and
+    // sending an unused one costs an upload.
+    let end = i + needle.length;
+    while (html[end] === ".") end++;
+    const next = html[end];
+    if (next === undefined || !KEY_CHAR.test(next)) return true;
+  }
+  return false;
+}
+
 /** A staged copy that will still be there when the render fetches it. */
 export function stagedSrc(a: RenderAsset, now: number): string | null {
   if (!a.service_key || !a.service_key_expires_at) return null;
@@ -80,7 +111,11 @@ function bytesToBase64(buf: ArrayBuffer): string {
  * Throws with the service's error detail when it refuses the job.
  */
 export async function startRender(io: RenderIO, args: RenderArgs, now = Date.now()): Promise<string> {
-  const referenced = args.assets.filter((a) => args.html.includes(`assets/${a.key}`));
+  const referenced = args.assets.filter((a) => usesAsset(args.html, a.key));
+  if (referenced.length > MAX_ASSETS) {
+    throw new Error(`This composition references ${referenced.length} files. An export supports up to ${MAX_ASSETS}.`);
+  }
+  const missing = (a: RenderAsset) => new Error(`Missing source file: ${a.key}. Upload it again and update the composition.`);
 
   const small = referenced.filter((a) => !stageable(a.content_type));
   if (small.reduce((sum, a) => sum + a.size, 0) > MAX_INLINE_BYTES) {
@@ -92,31 +127,55 @@ export async function startRender(io: RenderIO, args: RenderArgs, now = Date.now
   const inline: VideoAsset[] = [];
   for (const a of small) {
     const bytes = await io.bytes(a.key);
-    if (bytes) inline.push({ path: a.key, dataBase64: bytesToBase64(bytes) });
+    if (!bytes) throw missing(a);
+    inline.push({ path: a.key, dataBase64: bytesToBase64(bytes) });
   }
 
   const media = referenced.filter((a) => stageable(a.content_type));
-  const staged = async (fresh: boolean): Promise<VideoAsset[]> => {
-    const out = await Promise.all(
-      media.map(async (a): Promise<VideoAsset | null> => {
-        const src = fresh ? null : stagedSrc(a, now);
-        if (src) return { path: a.key, src };
-        const file = await io.stage(a);
-        await io.remember(a.id, file);
-        return file ? { path: a.key, src: file.src } : null;
-      }),
-    );
-    return out.filter((a): a is VideoAsset => a !== null);
-  };
+  // An upload gone from R2 fails the export by name: a render without it would
+  // come out with a hole where the clip was. Its dead pointer is cleared first.
+  async function upload(a: RenderAsset): Promise<VideoAsset> {
+    const file = await io.stage(a);
+    await io.remember(a.id, file);
+    if (!file) throw missing(a);
+    return { path: a.key, src: file.src };
+  }
+  // Path to asset, for the copies reused from an earlier export: only these can
+  // have gone stale. One uploaded just now is never retried.
+  const kept = new Map<string, RenderAsset>();
+  let manifest = await Promise.all(media.map(async (a): Promise<VideoAsset> => {
+    const src = stagedSrc(a, now);
+    if (!src) return upload(a);
+    kept.set(a.key, a);
+    return { path: a.key, src };
+  }));
 
   const opts = { html: args.html, fps: args.fps as 24 | 30 | 60, format: args.format, filename: args.filename };
-  try {
-    return await io.start({ ...opts, assets: [...(await staged(false)), ...inline] });
-  } catch (err) {
-    // A kept pointer the service no longer honours: the copy expired early, or
-    // the org's token changed (copies belong to the token). Stage again, once.
-    const stale = err instanceof ClawnifyServicesError && (err.code === "staged_file_missing" || err.code === "forbidden_source");
-    if (!stale) throw err;
-    return io.start({ ...opts, assets: [...(await staged(true)), ...inline] });
+  for (;;) {
+    try {
+      return await io.start({ ...opts, assets: [...manifest, ...inline] });
+    } catch (err) {
+      // A kept pointer the service no longer honours: the copy expired early, or
+      // the org's token changed (copies belong to the token).
+      if (!(err instanceof ClawnifyServicesError) || !kept.size) throw err;
+      const gone = err.code === "staged_file_missing";
+      if (!gone && err.code !== "forbidden_source") throw err;
+      // The file the service names, if it is one in this manifest. A name that
+      // is not (a contract that moved) is treated as no name, so every kept copy
+      // is refreshed, as before names existed, and never a failure on every export.
+      const said = err.body?.path;
+      const named = typeof said === "string" && manifest.some((entry) => entry.path === said) ? said : null;
+      if (named && !kept.has(named)) throw err;
+      // The service names the first copy it cannot use: stage that one again, not
+      // the whole manifest (a big clip is a big upload). A changed token outdates
+      // every kept copy, so they all go. Each pass empties some of `kept`, so
+      // this ends, with a second expired copy costing one more refusal, not a failure.
+      const redo = new Map([...kept].filter(([path]) => !(gone && named) || path === named));
+      for (const path of redo.keys()) kept.delete(path);
+      manifest = await Promise.all(manifest.map((entry) => {
+        const a = redo.get(entry.path);
+        return a ? upload(a) : entry;
+      }));
+    }
   }
 }
