@@ -105,6 +105,9 @@ function brandFindings(html: string, brand: Brand | null | undefined): Hyperfram
   }));
 }
 
+/** Names looked up on Google per lint: one request each, on every read and save. */
+const MAX_LOOKUPS = 8;
+
 /**
  * font_family_without_font_face says a family that is not bundled with the
  * renderer, and not loaded by a <link>, cannot be supplied. The renderer does
@@ -120,7 +123,9 @@ async function withoutGoogleFonts(html: string, f: HyperframeLintFinding): Promi
   // The rule lowercases the names; Google answers only to the name as written.
   const asWritten = new Map(fontFamiliesIn(html).map((n) => [n.toLowerCase(), n]));
   const names = listed.split(", ").map((n) => asWritten.get(n) ?? n);
-  const answers = await Promise.all(names.map(googleFontExists));
+  // Past a handful the rule's own finding stands, as when Google cannot be asked.
+  if (names.length > MAX_LOOKUPS) return f;
+  const answers = await Promise.all(names.map((n) => googleFontExists(n)));
   if (answers.includes(null)) return f;
   const missing = names.filter((_, i) => !answers[i]);
   if (!missing.length) return null;

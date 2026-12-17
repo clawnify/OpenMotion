@@ -10,12 +10,19 @@ import { googleFontsHref } from "../shared/brand.ts";
 // not remembered, so the next lint asks again.
 const known = new Map<string, boolean>();
 
-/** true or false from Google; null when it could not be reached. */
-export async function googleFontExists(family: string): Promise<boolean | null> {
+/**
+ * How long a lint waits for Google. A lint runs on every read and save of a
+ * composition and must never be the reason one hangs: past this it gives up
+ * and the renderer's own finding stands.
+ */
+export const LOOKUP_MS = 2000;
+
+/** true or false from Google; null when it could not be reached in time. */
+export async function googleFontExists(family: string, timeoutMs = LOOKUP_MS): Promise<boolean | null> {
   const cached = known.get(family);
   if (cached !== undefined) return cached;
   try {
-    const r = await fetch(googleFontsHref(family));
+    const r = await fetch(googleFontsHref(family), { signal: AbortSignal.timeout(timeoutMs) });
     const answer = r.ok ? true : r.status === 400 ? false : null;
     if (answer !== null) known.set(family, answer);
     return answer;
