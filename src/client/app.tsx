@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  AppNav,
   openChat,
+  openInDashboard,
   reportLocation,
   useChatContext,
   useHasChat,
@@ -9,9 +11,14 @@ import {
   useHostNavigate,
 } from "@clawnify/app/client";
 import { starterHtml } from "./starter";
+import { TEMPLATES, type Template } from "../shared/templates";
+import { EXPORT_FORMATS, type ExportFormat } from "../shared/export-format";
+import { returnPath, type GraphicOrigin } from "../shared/graphic";
 import { FORMATS, formatOf, frameOf, ratioLabel, withFrame } from "../shared/format";
 import { applyLayout, motionStart, type DemoLayout } from "../shared/screen-demo";
 import { mediaHtml, mediaId, mediaKind, placeMedia } from "../shared/media";
+import { formatBytes } from "../shared/upload-plan";
+import { cancelUpload, onUploaded, retryUpload, startUpload, useUploads, type UploadItem, type UploadedAsset } from "./uploads";
 import { Timeline, type TimelineEdit } from "./timeline";
 import { compositionLength } from "../shared/length";
 import type { Lint } from "../server/lint";
@@ -38,6 +45,9 @@ import {
   Sparkles,
   Download,
   Palette,
+  CornerDownLeft,
+  PictureInPicture2,
+  Rows2,
 } from "lucide-react";
 import {
   Command,
@@ -70,6 +80,10 @@ interface Composition {
   updated_at: string;
   /** What HyperFrames' linter says, on a single composition only (server/lint.ts). */
   lint?: Lint | null;
+  /** A graphic made for another app: where "Use in edit" sends it (shared/graphic.ts). */
+  origin?: GraphicOrigin | null;
+  /** The frame shown behind a graphic in the preview. */
+  guide_url?: string | null;
 }
 
 interface Asset {
@@ -90,6 +104,8 @@ interface RenderJob {
   error: string | null;
   /** The media-library asset this render produced. */
   asset_id: string | null;
+  /** mp4, or webm / mov with alpha. */
+  format?: ExportFormat;
   created_at: string;
   /** While rendering: waiting behind the org's other renders, or running. */
   phase?: "queued" | "running";
@@ -153,15 +169,27 @@ function useRouter() {
 
 export function App() {
   const { path, navigate } = useRouter();
-  // "/" → gallery; "/brand" → the brand; "/<id>" → composition editor.
+  // "/" → gallery; "/media" → the media library; "/brand" → the brand;
+  // "/<id>" → composition editor.
   const route = decodeURIComponent(path.replace(/^\/+|\/+$/g, ""));
-  const id = route === "brand" ? "" : route;
+  const id = route === "brand" || route === "media" ? "" : route;
+
+  // One navigation: the app's own sidebar opened directly, the dashboard's
+  // sidebar inside Clawnify. A video's editor sits under Videos.
+  const nav = [
+    { id: "videos", label: "Videos", href: "/", icon: "video", home: true },
+    { id: "media", label: "Media", href: "/media", icon: "image" },
+    { id: "brand", label: "Brand", href: "/brand", icon: "sparkles" },
+  ];
+  const active = route === "media" || route === "brand" ? route : "videos";
 
   return (
-    <div className="h-dvh flex flex-col text-foreground">
+    <div className="h-dvh flex flex-col md:flex-row text-foreground">
+      <AppNav title="OpenMotion" icon="video" groups={[{ items: nav }]} active={active} onNavigate={(item) => navigate(item.href!)} />
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col">
       {/* Brand row: the app icon is the identity object, and the accent hue
           lives here (plus count badges and the focus ring) and nowhere else. */}
-      <header className="flex items-center gap-2 px-5 h-14 border-b border-border bg-surface shrink-0">
+      <header className="flex items-center gap-2 px-5 h-10 border-b border-border bg-surface shrink-0">
         {route && (
           <button onClick={() => navigate("/")} className={`${btnGhost} -ml-2`}>
             <ArrowLeft className="w-4 h-4" /> Videos
@@ -170,7 +198,7 @@ export function App() {
         <span className="grid place-items-center w-7 h-7 rounded-sm bg-accent text-on-accent shrink-0">
           <Film className="w-4 h-4" />
         </span>
-        <span className="text-heading-3">OpenMotion</span>
+        <span className="text-sm font-semibold">OpenMotion</span>
         <span className="text-fine text-faint hidden sm:inline">motion graphics as code</span>
         {/* The editor portals its actions (issues, Ask AI, export) in here, so
             they ride the top bar while their state stays in the editor. Empty
@@ -180,12 +208,28 @@ export function App() {
 
       {route === "brand" ? (
         <BrandPage />
+      ) : route === "media" ? (
+        <MediaPage />
       ) : id ? (
         <EditorRoute id={id} navigate={navigate} />
       ) : (
         <Gallery navigate={navigate} />
       )}
+      </div>
     </div>
+  );
+}
+
+/** The Media library on its own screen: upload a logo, a photo or a clip
+ *  before opening a video, then add it from the editor's Media panel. */
+function MediaPage() {
+  useChatContext({ label: "Media" });
+  return (
+    <main className="flex-1 min-h-0">
+      <div className="max-w-6xl mx-auto h-full">
+        <MediaSidebar changes={0} grid />
+      </div>
+    </main>
   );
 }
 
@@ -229,6 +273,19 @@ function Gallery({ navigate }: { navigate: (to: string) => void }) {
     }
   }
 
+  // A template starts with its layout set and its places empty. The AI, when
+  // there is one, is handed the rest as a draft for the user to finish.
+  async function newFromTemplate(t: Template) {
+    setCreating(true);
+    try {
+      const c = await api.send<Composition>("POST", "/api/compositions", { template: t.id });
+      navigate(`/${c.id}`);
+      if (hasChat) openChat(`In the OpenMotion video "${c.name}", a template with empty places for a demo recording and for me: `);
+    } finally {
+      setCreating(false);
+    }
+  }
+
   return (
     <main className="flex-1 overflow-y-auto">
       <div className="max-w-6xl mx-auto px-6 py-8">
@@ -252,7 +309,7 @@ function Gallery({ navigate }: { navigate: (to: string) => void }) {
               Brand
             </button>
             {comps && comps.length > 0 && (
-              <ShapeMenu align="end" onPick={newVideo}>
+              <ShapeMenu align="end" onPick={newVideo} onTemplate={newFromTemplate}>
                 <button disabled={creating} className={`${hasChat ? btnSecondary : btnPrimary} shrink-0`}>
                   {creating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
                   New video
@@ -287,7 +344,7 @@ function Gallery({ navigate }: { navigate: (to: string) => void }) {
                 : "Start from a working title card and change the words."
             }
             action={
-              <ShapeMenu onPick={newVideo}>
+              <ShapeMenu onPick={newVideo} onTemplate={newFromTemplate}>
                 <button disabled={creating} className={hasChat ? btnSecondary : btnPrimary}>
                   <Plus className="w-4 h-4" /> New video
                 </button>
@@ -335,11 +392,14 @@ function ShapeMenu({
   align,
   chosen,
   onPick,
+  onTemplate,
   children,
 }: {
   align?: "start" | "end";
   chosen?: string;
   onPick: (shape: Shape) => void;
+  /** Also list the templates; picking one calls this. */
+  onTemplate?: (template: Template) => void;
   children: React.ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -366,6 +426,28 @@ function ShapeMenu({
               <Check className={`w-4 h-4 shrink-0 ${o.id === chosen ? "" : "invisible"}`} aria-hidden />
             </CommandItem>
           ))}
+          {onTemplate && (
+            <CommandGroup heading="Templates">
+              {TEMPLATES.map((t) => (
+                <CommandItem
+                  key={t.id}
+                  value={t.id}
+                  onSelect={() => {
+                    setOpen(false);
+                    onTemplate(t);
+                  }}
+                >
+                  <span className="w-5 h-5 shrink-0 grid place-items-center text-muted" aria-hidden>
+                    {t.id === "avatar-demo-split" ? <Rows2 className="w-4 h-4" /> : <PictureInPicture2 className="w-4 h-4" />}
+                  </span>
+                  <span className="flex-1 min-w-0">
+                    <span className="block truncate">{t.name}</span>
+                    <span className="block truncate text-fine text-faint">{t.hint}</span>
+                  </span>
+                </CommandItem>
+              ))}
+            </CommandGroup>
+          )}
         </Command>
       </PopoverContent>
     </Popover>
@@ -934,6 +1016,12 @@ function Editor({
     }
   }
 
+  /** Save before an export only when something on screen is not saved yet. */
+  async function saveIfChanged() {
+    const s0 = saved.current;
+    if (html !== s0.html || name !== s0.name || fps !== s0.fps) await save();
+  }
+
   async function remove() {
     await api.send("DELETE", `/api/compositions/${comp.id}`);
     navigate("/");
@@ -959,7 +1047,16 @@ function Editor({
                 <Sparkles className="w-4 h-4" /> Ask AI
               </button>
             )}
-            <ExportMenu comp={{ ...comp, name }} changes={changes} onDone={() => setChanges((n) => n + 1)} />
+            {comp.origin && (
+              <UseInEdit comp={comp} origin={comp.origin} content={`${fps}\n${html}`} beforeExport={saveIfChanged} />
+            )}
+            <ExportMenu
+              comp={{ ...comp, name }}
+              changes={changes}
+              beforeExport={saveIfChanged}
+              primary={!comp.origin}
+              onDone={() => setChanges((n) => n + 1)}
+            />
           </>,
           topbarSlot,
         )}
@@ -1233,6 +1330,15 @@ function textOf(el: Element): string {
     .trim();
 }
 
+/** What textOf reads back from a clip once applyClipPatch has written `text` into it. */
+function readsAs(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .join("\n")
+    .trim();
+}
+
 /** Parse HyperFrames `.clip` elements out of the composition HTML into tracks. */
 function parseClips(html: string): { clips: Clip[]; tracks: number } {
   let clips: Clip[] = [];
@@ -1433,17 +1539,23 @@ function Inspector({
 }) {
   const typeLabel = clip.type[0].toUpperCase() + clip.type.slice(1);
   const num = (v: string) => (v === "" ? 0 : parseFloat(v) || 0);
+  // The text box shows what was typed. The clip's text is read back from the
+  // HTML, trimmed, so showing that would drop a new line or a space the moment
+  // it is typed. A change made elsewhere (undo, the AI) reads differently, and
+  // replaces what was typed.
+  const [typed, setTyped] = useState(clip.text);
+  const text = readsAs(typed) === clip.text ? typed : clip.text;
 
   return (
     <div className="overflow-hidden">
       {/* header zone */}
-      <div className="flex items-center gap-2.5 px-4 h-12 border-b border-border">
+      <div className="flex items-center gap-2.5 px-4 h-10 border-b border-border">
         {/* Category bar: the cheapest visible classification there is, and it
             never competes with the text. */}
         <span className={`w-0.5 h-6 rounded-full shrink-0 ${CLIP_BAR[clip.type]}`} />
         <span className="text-muted">{clipIcon(clip.type)}</span>
         <div className="min-w-0">
-          <div className="text-heading-3 truncate">{typeLabel}</div>
+          <div className="text-sm font-semibold truncate">{typeLabel}</div>
         </div>
         <span className={`ml-auto shrink-0 tabular-nums ${chip}`}>Track {clip.track + 1}</span>
         <button onClick={onClose} className={btnIcon} aria-label="Close inspector">
@@ -1467,9 +1579,12 @@ function Inspector({
               ) : (
                 <textarea
                   className={`${inputCls} resize-none`}
-                  rows={Math.min(4, Math.max(1, clip.text.split("\n").length))}
-                  value={clip.text}
-                  onChange={(e) => onChange({ text: e.target.value })}
+                  rows={Math.min(4, Math.max(1, text.split("\n").length))}
+                  value={text}
+                  onChange={(e) => {
+                    setTyped(e.target.value);
+                    onChange({ text: e.target.value });
+                  }}
                 />
               )}
             </Field>
@@ -1578,86 +1693,110 @@ function toHex(color: string): string {
 
 // ── media ────────────────────────────────────────────────────────────
 
-/** A file's length in seconds, read from its metadata; null for a still, or
- *  when it cannot be read in 3 s. Measured here because the upload streams the
- *  bytes away and the server never decodes media. */
-function probeFile(file: File): Promise<number | null> {
-  if (!/^(video|audio)\//.test(file.type)) return Promise.resolve(null);
-  return new Promise((done) => {
-    const url = URL.createObjectURL(file);
-    const el = document.createElement(file.type.startsWith("audio/") ? "audio" : "video");
-    const finish = (d: number | null) => {
-      clearTimeout(timer);
-      URL.revokeObjectURL(url);
-      done(d);
-    };
-    const timer = setTimeout(() => finish(null), 3000);
-    el.preload = "metadata";
-    el.onloadedmetadata = () => finish(Number.isFinite(el.duration) && el.duration > 0 ? el.duration : null);
-    el.onerror = () => finish(null);
-    el.src = url;
-  });
+const fmtSeconds = (d: number) => (d >= 60 ? `${Math.floor(d / 60)}:${String(Math.round(d % 60)).padStart(2, "0")}` : `${d.toFixed(1)} s`);
+
+function UploadTray({ uploads }: { uploads: UploadItem[] }) {
+  if (uploads.length === 0) return null;
+  return (
+    <ul className="mb-3 space-y-1.5" aria-label="Uploads">
+      {uploads.map((u) => {
+        const pct = u.size ? Math.min(100, Math.round((u.sent / u.size) * 100)) : 0;
+        return (
+          <li key={u.id} className="rounded-sm bg-surface shadow-edge px-2 py-1.5">
+            <div className="flex items-center gap-1.5">
+              <span className="flex-1 min-w-0 truncate text-fine" title={u.name}>
+                {u.name}
+              </span>
+              {u.status === "failed" && (
+                <button onClick={() => retryUpload(u.id)} className="text-fine text-foreground hover:underline shrink-0">
+                  Retry
+                </button>
+              )}
+              {u.status !== "finishing" && (
+                <button
+                  onClick={() => cancelUpload(u.id)}
+                  className="grid place-items-center w-5 h-5 rounded-xs text-faint hover:text-foreground hover:bg-surface-sunken shrink-0"
+                  aria-label={u.status === "failed" ? `Discard ${u.name}` : `Cancel uploading ${u.name}`}
+                  title={u.status === "failed" ? "Discard" : "Cancel upload"}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            {u.status === "failed" ? (
+              <p className="text-fine text-danger mt-0.5 [overflow-wrap:anywhere]">{u.error}</p>
+            ) : (
+              <>
+                <div
+                  className="mt-1 h-1 rounded-full bg-border overflow-hidden"
+                  role="progressbar"
+                  aria-label={`Uploading ${u.name}`}
+                  aria-valuenow={pct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div className="h-full bg-primary transition-[width]" style={{ width: `${pct}%` }} />
+                </div>
+                <p className="text-fine text-muted mt-0.5 tabular-nums">
+                  {u.status === "finishing"
+                    ? "Adding to the library…"
+                    : `${pct}% of ${formatBytes(u.size)}`}
+                </p>
+              </>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
 }
 
-const fmtSeconds = (d: number) => (d >= 60 ? `${Math.floor(d / 60)}:${String(Math.round(d % 60)).padStart(2, "0")}` : `${d.toFixed(1)} s`);
+/** Overlay recently finished uploads onto a fetched list so a slow load never hides them. */
+function mergeArrivals(rows: Asset[], recent: UploadedAsset[]): Asset[] {
+  if (recent.length === 0) return rows;
+  const byId = new Map(recent.map((a) => [a.id, a as Asset]));
+  const merged = rows.map((r) => {
+    const fresh = byId.get(r.id);
+    if (!fresh) return r;
+    byId.delete(r.id);
+    return { ...r, ...fresh };
+  });
+  return [...byId.values(), ...merged];
+}
 
 /**
  * The Media library beside the preview, as in OpenVideo: click an item to put
  * it in the video at the playhead. Files dropped anywhere on it upload.
  */
-function MediaSidebar({ changes, onAdd }: { changes: number; onAdd: (a: Asset) => void }) {
+function MediaSidebar({ changes, onAdd, grid }: { changes: number; onAdd?: (a: Asset) => void; grid?: boolean }) {
   const [assets, setAssets] = useState<Asset[] | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
-  const [uploading, setUploading] = useState(false);
-  const [uploadErr, setUploadErr] = useState("");
   const [dragging, setDragging] = useState(false);
   const [confirmDel, setConfirmDel] = useState<Asset | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const loadSeqRef = useRef(0);
+  const arrivalsDuringLoadRef = useRef<UploadedAsset[]>([]);
+  const uploads = useUploads();
 
   async function load() {
-    setAssets(await api.get<Asset[]>("/api/assets"));
+    const seq = ++loadSeqRef.current;
+    arrivalsDuringLoadRef.current = [];
+    const rows = await api.get<Asset[]>("/api/assets");
+    if (seq !== loadSeqRef.current) return;
+    setAssets(mergeArrivals(rows, arrivalsDuringLoadRef.current));
   }
   useEffect(() => {
     load();
   }, [changes]);
-
-  async function upload(files: FileList | null) {
-    if (!files?.length) return;
-    setUploading(true);
-    setUploadErr("");
-    const failed: string[] = [];
-    try {
-      for (const f of Array.from(files)) {
-        const probe = probeFile(f);
-        // The file itself is the body, so the server streams it to storage
-        // instead of holding it: a big clip uploads like a small one.
-        const res = await fetch(`/api/assets?name=${encodeURIComponent(f.name)}`, {
-          method: "POST",
-          headers: { "Content-Type": f.type || "application/octet-stream" },
-          body: f,
-        });
-        if (!res.ok) {
-          // A file past the platform's request limit is turned away before it
-          // reaches the app, as a 413 with no JSON.
-          const msg = await res.json().then((b) => (b as { error?: string }).error).catch(() => null);
-          failed.push(res.status === 413 && !msg ? `${f.name} is too big to upload here. Shorten or compress it.` : `${f.name}: ${msg || `upload failed (${res.status})`}`);
-          continue;
-        }
-        const row = (await res.json()) as Asset;
-        // The length lands after the upload, so a slow probe never holds it up.
-        const duration = await probe;
-        if (duration) await api.send("PATCH", `/api/assets/${row.id}`, { duration });
-      }
-      await load();
-    } catch (e) {
-      failed.push(String((e as Error).message || e));
-    } finally {
-      setUploading(false);
-      setUploadErr(failed.join(" "));
-    }
-  }
+  useEffect(() => {
+    return onUploaded((asset) => {
+      arrivalsDuringLoadRef.current = [asset, ...arrivalsDuringLoadRef.current.filter((x) => x.id !== asset.id)];
+      setAssets((prev) => mergeArrivals(prev ?? [], [asset]));
+    });
+  }, []);
 
   async function del(id: string) {
+    arrivalsDuringLoadRef.current = arrivalsDuringLoadRef.current.filter((x) => x.id !== id);
     await api.send("DELETE", `/api/assets/${id}`);
     load();
   }
@@ -1665,6 +1804,7 @@ function MediaSidebar({ changes, onAdd }: { changes: number; onAdd: (a: Asset) =
   /** Added at its real length: one stored without it (an older upload) is
    *  measured now and the library keeps the answer, as OpenVideo heals them. */
   async function add(a: Asset) {
+    if (!onAdd) return;
     if (a.duration || !/^(video|audio)\//.test(a.content_type)) return onAdd(a);
     const seconds = await Promise.race([clipSeconds(a), new Promise<number>((done) => setTimeout(() => done(0), 5000))]);
     if (!seconds) return onAdd(a);
@@ -1679,7 +1819,7 @@ function MediaSidebar({ changes, onAdd }: { changes: number; onAdd: (a: Asset) =
     setTimeout(() => setCopied(null), 1200);
   }
 
-  const addable = (a: Asset) => mediaKind(a.content_type) !== null;
+  const addable = (a: Asset) => !!onAdd && mediaKind(a.content_type) !== null;
   // Row actions show on hover or keyboard focus, and always on touch screens.
   const reveal = "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100";
 
@@ -1697,22 +1837,13 @@ function MediaSidebar({ changes, onAdd }: { changes: number; onAdd: (a: Asset) =
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);
-        upload(e.dataTransfer.files);
+        startUpload(e.dataTransfer.files);
       }}
     >
-      {uploadErr && (
-        <div role="alert" className="mx-4 mt-4 flex items-start gap-2 rounded-sm bg-danger-tint px-3 py-2 text-body-sm text-danger">
-          <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-          <span className="flex-1 min-w-0 [overflow-wrap:anywhere]">{uploadErr}</span>
-          <button onClick={() => setUploadErr("")} className={btnIcon} aria-label="Dismiss">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
       <div className="px-4 pt-4 pb-2 shrink-0 flex items-center gap-2">
         <h2 className="flex-1 text-label text-muted">Media</h2>
-        <button onClick={() => fileRef.current?.click()} disabled={uploading} className={btnSecondary}>
-          {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+        <button onClick={() => fileRef.current?.click()} className={btnSecondary}>
+          <Upload className="w-4 h-4" />
           Upload
         </button>
         <input
@@ -1722,31 +1853,36 @@ function MediaSidebar({ changes, onAdd }: { changes: number; onAdd: (a: Asset) =
           multiple
           hidden
           onChange={(e) => {
-            upload(e.target.files);
+            startUpload(e.target.files);
             e.target.value = "";
           }}
         />
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 pb-4 min-h-0">
-        {assets?.length === 0 && (
+        <UploadTray uploads={uploads} />
+        {assets?.length === 0 && uploads.length === 0 && (
           <EmptyState
             icon={<Film className="w-8 h-8" />}
             title="No media yet"
-            body="Upload or drop a logo, a photo, a clip or a sound, then click it to put it in the video at the playhead."
+            body={
+              onAdd
+                ? "Upload or drop a logo, a photo, a clip or a sound, then click it to put it in the video at the playhead."
+                : "Upload or drop a logo, a photo, a clip or a sound. Every video's editor lists it in its Media panel."
+            }
           />
         )}
-        <ul className="space-y-2">
+        <ul className={grid ? "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3" : "space-y-2"}>
           {assets?.map((a) => (
             <li key={a.id} className={`${card} group relative overflow-hidden`}>
               <button
                 onClick={() => add(a)}
                 disabled={!addable(a)}
-                aria-label={`Add ${a.name} to the video`}
-                title={addable(a) ? "Add to the video at the playhead" : "This kind of file can't go in a video"}
-                className="block w-full text-left disabled:cursor-not-allowed"
+                aria-label={onAdd ? `Add ${a.name} to the video` : a.name}
+                title={!onAdd ? a.name : addable(a) ? "Add to the video at the playhead" : "This kind of file can't go in a video"}
+                className={`block w-full text-left ${onAdd ? "disabled:cursor-not-allowed" : "cursor-default"}`}
               >
-                <div className="relative h-20 bg-surface-sunken grid place-items-center overflow-hidden">
+                <div className={`relative ${grid ? "aspect-video" : "h-20"} bg-surface-sunken grid place-items-center overflow-hidden`}>
                   {a.content_type.startsWith("image/") ? (
                     <img src={`/api/uploads/${a.key}`} alt="" className="w-full h-full object-cover" />
                   ) : a.content_type.startsWith("video/") ? (
@@ -2237,7 +2373,21 @@ function LintMenu({ lint, onFix }: { lint: Lint | null; onFix?: (lint: Lint) => 
  * tab or a reload loses nothing: reopening the video picks the export up again.
  * Only an export started in this tab downloads by itself when it is done.
  */
-function ExportMenu({ comp, changes, onDone }: { comp: Composition; changes: number; onDone: () => void }) {
+function ExportMenu({
+  comp,
+  changes,
+  beforeExport,
+  primary,
+  onDone,
+}: {
+  comp: Composition;
+  changes: number;
+  /** Saves what is on screen, so the export is of it. */
+  beforeExport: () => Promise<void>;
+  /** The top bar's main action, unless "Use in edit" is. */
+  primary: boolean;
+  onDone: () => void;
+}) {
   const [open, setOpen] = useState(false);
   // null = not loaded yet: never claim "no exports" before we know.
   const [jobs, setJobs] = useState<RenderJob[] | null>(null);
@@ -2287,17 +2437,18 @@ function ExportMenu({ comp, changes, onDone }: { comp: Composition; changes: num
     if (!job.output_url) return;
     const a = document.createElement("a");
     a.href = job.output_url;
-    a.download = `${comp.name || "video"}.mp4`;
+    a.download = `${comp.name || "video"}.${EXPORT_FORMATS[job.format ?? "mp4"].ext}`;
     document.body.appendChild(a);
     a.click();
     a.remove();
   }
 
-  async function exportMp4() {
+  async function startExport(format: ExportFormat) {
     setOpen(false);
     setErr("");
     try {
-      const job = await api.send<RenderJob>("POST", "/api/renders", { composition_id: comp.id });
+      await beforeExport();
+      const job = await api.send<RenderJob>("POST", "/api/renders", { composition_id: comp.id, format });
       if (job.status === "failed") setErr(job.error || "The export failed.");
       else startedHere.current = job.id;
       setNow(Date.now());
@@ -2325,7 +2476,7 @@ function ExportMenu({ comp, changes, onDone }: { comp: Composition; changes: num
       )}
       <Popover open={open} onOpenChange={(o) => !pending && setOpen(o)}>
         <PopoverTrigger asChild>
-          <button disabled={!!pending} className={btnPrimary}>
+          <button disabled={!!pending} className={primary ? btnPrimary : btnSecondary}>
             {pending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
             {pending
               ? `${pending.phase === "queued" ? "Waiting for other exports" : "Exporting"}… ${elapsed}s`
@@ -2334,13 +2485,15 @@ function ExportMenu({ comp, changes, onDone }: { comp: Composition; changes: num
         </PopoverTrigger>
         <PopoverContent align="end">
           <Command label="Export">
-            <CommandItem value="export-mp4" onSelect={exportMp4}>
-              <Film className="w-4 h-4 shrink-0 text-muted" />
-              <span className="flex-1 min-w-0">
-                <span className="block truncate">Export MP4</span>
-                <span className="block truncate text-fine text-faint">Downloads when it is ready</span>
-              </span>
-            </CommandItem>
+            {(Object.keys(EXPORT_FORMATS) as ExportFormat[]).map((f) => (
+              <CommandItem key={f} value={`export-${f}`} onSelect={() => startExport(f)}>
+                <Film className="w-4 h-4 shrink-0 text-muted" />
+                <span className="flex-1 min-w-0">
+                  <span className="block truncate">Export {EXPORT_FORMATS[f].label}</span>
+                  <span className="block truncate text-fine text-faint">{EXPORT_FORMATS[f].hint}</span>
+                </span>
+              </CommandItem>
+            ))}
             {jobs === null ? (
               <div className="px-2 py-2">
                 <div className="h-3 w-2/3 rounded-full bg-surface-sunken animate-pulse" />
@@ -2352,6 +2505,9 @@ function ExportMenu({ comp, changes, onDone }: { comp: Composition; changes: num
                     <CommandItem key={j.id} value={`export-${j.id}`} onSelect={() => download(j)}>
                       <Download className="w-4 h-4 shrink-0 text-muted" />
                       <span className="flex-1 truncate tabular-nums">{fmtExportDate(j.created_at)}</span>
+                      {j.format && j.format !== "mp4" && (
+                        <span className="text-fine text-faint">{EXPORT_FORMATS[j.format].ext.toUpperCase()}</span>
+                      )}
                       <span className="text-fine text-faint">Download</span>
                     </CommandItem>
                   ))}
@@ -2361,6 +2517,92 @@ function ExportMenu({ comp, changes, onDone }: { comp: Composition; changes: num
           </Command>
         </PopoverContent>
       </Popover>
+    </>
+  );
+}
+
+/**
+ * "Use in edit": a graphic made for another app (OpenVideo's "Add motion
+ * graphic") renders to a transparent WebM, and the app it came from opens on
+ * the page it asked from, with the export to take. That app pulls the file
+ * through the platform's app proxy and puts it on the layer it linked.
+ *
+ * Opening the other app answers a click, so the dashboard honours it while
+ * this frame still has the focus when the render lands. If it does not (the
+ * person clicked elsewhere meanwhile), the button stays to open it by hand.
+ */
+function UseInEdit({
+  comp,
+  origin,
+  content,
+  beforeExport,
+}: {
+  comp: Composition;
+  origin: GraphicOrigin;
+  /** What a render draws (fps and HTML, as on screen). */
+  content: string;
+  beforeExport: () => Promise<void>;
+}) {
+  const [job, setJob] = useState<RenderJob | null>(null);
+  const [err, setErr] = useState("");
+  const where = origin.label || "the editor";
+
+  // A render holds the graphic as it was when it started. After any edit it is
+  // stale: forget it, so a finished one is not sent back and a running one does
+  // not move the person away mid-edit. The next click renders what is on screen.
+  useEffect(() => {
+    setJob(null);
+  }, [content]);
+
+  function sendBack(j: RenderJob) {
+    openInDashboard({ kind: "app", slug: origin.app, path: returnPath(origin, comp.id, j.id) });
+  }
+
+  useEffect(() => {
+    if (job?.status !== "rendering") return;
+    const id = job.id;
+    const poll = setInterval(async () => {
+      const j = await api.get<RenderJob>(`/api/renders/${id}`).catch(() => null);
+      if (!j || j.status === "rendering") return;
+      setJob(j);
+      if (j.status === "failed") setErr(j.error || "The render failed.");
+      if (j.status === "completed") sendBack(j);
+    }, 3000);
+    return () => clearInterval(poll);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job?.id, job?.status]);
+
+  async function start() {
+    if (job?.status === "completed") return sendBack(job);
+    setErr("");
+    try {
+      await beforeExport();
+      const j = await api.send<RenderJob>("POST", "/api/renders", { composition_id: comp.id, format: "webm" });
+      setJob(j);
+      if (j.status === "failed") setErr(j.error || "The render failed.");
+    } catch (e) {
+      setErr(String((e as Error).message || e));
+    }
+  }
+
+  const rendering = job?.status === "rendering";
+  return (
+    <>
+      {err && (
+        <div role="alert" className="fixed bottom-4 right-4 z-50 flex max-w-md items-start gap-2 rounded-sm bg-danger-tint px-3 py-2 text-body-sm text-danger shadow-float">
+          <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+          <span className="flex-1 min-w-0 [overflow-wrap:anywhere]">
+            Could not make the graphic for {where}: {err.length > 300 ? `${err.slice(0, 300)}…` : err}
+          </span>
+          <button onClick={() => setErr("")} className={btnIcon} aria-label="Dismiss">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+      <button onClick={start} disabled={rendering} className={btnPrimary} title={`Render a transparent graphic and put it in ${where}`}>
+        {rendering ? <Loader2 className="w-4 h-4 animate-spin" /> : <CornerDownLeft className="w-4 h-4" />}
+        {rendering ? "Rendering…" : job?.status === "completed" ? `Open ${where}` : "Use in edit"}
+      </button>
     </>
   );
 }

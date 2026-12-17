@@ -193,7 +193,7 @@ export function Timeline({
   return (
     <div className={`${card} text-foreground overflow-hidden select-none`}>
       {/* transport + zoom */}
-      <div className="flex items-center gap-2 px-3 h-9 border-b border-border">
+      <div className="flex items-center gap-2 px-3 h-10 border-b border-border">
         <button onClick={onTogglePlay} className={btnIcon} aria-label={playing ? "Pause" : "Play"} title={playing ? "Pause (space)" : "Play (space)"}>
           {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
         </button>

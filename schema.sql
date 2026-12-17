@@ -17,7 +17,13 @@ CREATE TABLE IF NOT EXISTS compositions (
   html TEXT NOT NULL DEFAULT '',
   fps INTEGER NOT NULL DEFAULT 30,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  -- A graphic made for another app (shared/graphic.ts). guide_key: a frame of
+  -- the shot it goes over, in R2, shown behind the canvas in the preview and
+  -- never rendered. origin: JSON {app, path, label}, where "Use in edit"
+  -- sends the finished graphic back.
+  guide_key TEXT,
+  origin TEXT
 );
 
 -- Media library: logos, product-demo clips, images the user uploads. Stored in
@@ -50,11 +56,14 @@ CREATE TABLE IF NOT EXISTS assets (
   -- the file (shared/words.ts). Speech made here has them from the voice
   -- provider; recordings get them from POST /api/assets/:id/transcribe. Null:
   -- never transcribed; []: nobody speaks.
-  words TEXT
+  words TEXT,
+  -- Free-text notes about the asset (e.g. visual/gesture cues for a recorded
+  -- take, or "archive"). Editable via PATCH /api/assets/:id.
+  notes TEXT
 );
 
--- Render jobs: one row per render. The MP4 is stored in R2 and served from
--- output_url. status: rendering | completed | failed.
+-- Render jobs: one row per render. The file (MP4, or a transparent WebM or
+-- MOV) is stored in R2 and served from output_url. status: rendering | completed | failed.
 CREATE TABLE IF NOT EXISTS render_jobs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   composition_id TEXT NOT NULL,
@@ -71,7 +80,9 @@ CREATE TABLE IF NOT EXISTS render_jobs (
   -- is polled until it lands (src/server/exports.ts).
   service_job_id TEXT,
   -- The video's length when it was exported, for the media-library asset.
-  seconds REAL
+  seconds REAL,
+  -- mp4, or webm / mov with an alpha channel (shared/export-format.ts).
+  format TEXT NOT NULL DEFAULT 'mp4'
 );
 
 CREATE INDEX IF NOT EXISTS idx_render_jobs_composition ON render_jobs(composition_id);
@@ -105,6 +116,34 @@ CREATE TABLE IF NOT EXISTS presenter_jobs (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Lip sync: the person's own takes cut to the voice's length (Clawnify
+-- Services /video/edit), then the mouth reshaped to the voice at fal.ai.
+-- status: editing -> syncing -> completed | failed. See src/server/lipsync.ts.
+CREATE TABLE IF NOT EXISTS lipsync_jobs (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'editing',
+  take_asset_ids TEXT NOT NULL,
+  audio_asset_id TEXT NOT NULL,
+  audio_seconds REAL NOT NULL,
+  estimated_cost_usd REAL NOT NULL,
+  voice_src TEXT NOT NULL,
+  edit_job_id TEXT NOT NULL,
+  fal_request_id TEXT,
+  fal_status_url TEXT,
+  fal_response_url TEXT,
+  asset_id TEXT,
+  error TEXT,
+  warning TEXT,
+  -- The consent record, as for presenters: the person in the takes agreed to
+  -- be lip-synced. Who (an email when a person asked), how, when.
+  consent_by TEXT,
+  consent_caller TEXT NOT NULL,
+  consent_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- The brand: one row (id 1) or none. Colours are #rrggbb, fonts are Google
 -- Fonts family names, the logo is a media-library asset. Read by the agent
 -- before it writes a video (GET /api/brand), used by a new video's starter,
@@ -121,3 +160,23 @@ CREATE TABLE IF NOT EXISTS brand (
   notes TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Video analysis: watches an uploaded video via Clawnify Services
+-- (/video/analyze) and extracts timestamped visual beats/notes or answers a
+-- prompt. status: analyzing -> completed | failed. See src/server/analyze.ts.
+CREATE TABLE IF NOT EXISTS analysis_jobs (
+  id TEXT PRIMARY KEY,
+  asset_id TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'takes',
+  prompt TEXT NOT NULL,
+  save_notes INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'analyzing',
+  service_job_id TEXT NOT NULL,
+  result TEXT,
+  notes_written TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_analysis_jobs_asset ON analysis_jobs(asset_id);
