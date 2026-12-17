@@ -122,3 +122,22 @@ test("stored words read back, and anything else reads as none", () => {
   assert.equal(parseWords("{"), null);
   assert.equal(parseWords('{"text":"a"}'), null);
 });
+
+test("audio tags are not words: their time is a gap, and the caption line breaks there", () => {
+  const script = "[casual] Which model? [laughs] Honestly. [Quiet, measured narration] Ask.";
+  const words = wordsFromAlignment(alignment(script), { dropTags: true });
+  assert.deepEqual(words.map((w) => w.text), ["Which", "model?", "Honestly.", "Ask."]);
+  // "Honestly." starts where it is spoken, after the tag's time, not where "model?" ends.
+  assert.equal(words[2].start, Math.round(script.indexOf("Honestly") * 0.05 * 1000) / 1000);
+  assert.ok(words[2].start - words[1].end >= 0.15);
+  assert.deepEqual(groupWords(words, 4).map((g) => g.text), ["Which model?", "Honestly.", "Ask."]);
+});
+
+test("punctuation right after a tag stays on the word before it; an unclosed bracket is text", () => {
+  assert.deepEqual(wordsFromAlignment(alignment("Wrong question[laughs]. Next"), { dropTags: true }).map((w) => w.text), ["Wrong", "question.", "Next"]);
+  assert.deepEqual(wordsFromAlignment(alignment("Plan [B then"), { dropTags: true }).map((w) => w.text), ["Plan", "[B", "then"]);
+});
+
+test("without dropTags, brackets are text, as older models read them", () => {
+  assert.deepEqual(wordsFromAlignment(alignment("Say [laughs] now")).map((w) => w.text), ["Say", "[laughs]", "now"]);
+});

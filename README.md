@@ -2,6 +2,8 @@
 
 [![Deploy with Clawnify](https://app.clawnify.com/deploy-button.svg)](https://app.clawnify.com/deploy?repo=clawnify/OpenMotion)
 
+Part of the [Clawnify v1 library](https://www.clawnify.com/v1/motion-graphics?utm_source=github&utm_medium=readme&utm_campaign=OpenMotion): working internal apps you add to your workspace and adapt to your business.
+
 Open-source **motion graphics as code**. A video is plain **HTML on a timeline**: write it yourself or have an AI agent write it, drop in your own media (logos, product demos), scrub the preview, and render to **MP4**. An open-source app template provided by [Clawnify.com](https://clawnify.com).
 
 Built on **[HyperFrames](https://github.com/heygen-com/hyperframes)** (HTML to MP4, Apache-2.0), so there is no proprietary format and no per-seat license.
@@ -13,12 +15,14 @@ Agents are already good at writing motion graphics as code. Where it gets hard i
 ## Features
 
 - **Describe a video**: inside Clawnify, write what you want (what it is for, how long, vertical or landscape) and your AI agent builds it. **Ask AI** in the editor changes the video on screen, and the preview updates in place.
+- **Templates**: start from a layout with its places empty, in **New video > Templates**: the demo above and you below, or you in a circle over the demo. Fill them with your own clips, as many as the video needs, or ask the AI to.
 - **Timeline editor**: drag a clip to move it or onto another track, drag its edges to trim it, zoom in to the frame, and undo anything (Cmd/Ctrl-Z). Clips snap to the playhead and to each other, and every change is written back to the composition's timing attributes.
 - **Catches what would render wrong**: every save runs HyperFrames' own linter, so a title a GSAP tween knocks off centre or a timeline that never plays shows up as an issue with its fix before you export, and **Ask AI to fix** hands the list to your agent.
 - **Your brand, set once**: save your colours (background, text, accent, secondary), a heading and a body font (any Google Fonts family) and your logo on the Brand page. New videos start in it, your agent writes every video in it, and a colour outside it shows up as an issue.
 - **Live preview**: one clock keeps the preview and the timeline in sync.
 - **Bring your own media**: upload logos, photos, product clips and sound in the Media sidebar and click one to put it in the video at the playhead, or reference it by path (`assets/your-logo.png`) in the HTML.
 - **Export when you need a file**: the preview is the video, so nothing renders until you export. Export makes a real MP4 in the background, downloads it when it is ready and keeps it in your media library. A long video or a closed tab loses nothing: reopen the video and the export picks up where it was.
+- **Graphics over your footage**: export a transparent WebM or MOV, so a label, an arrow or an outline lays over a shot in a video editor. From OpenVideo, **Add motion graphic** opens a graphic here at the shot's size with a frame of the shot behind the canvas as a guide, and **Use in edit** puts the finished graphic back on that layer.
 - **Voiceovers and presenters**: turn a script into speech in one of your ElevenLabs voices, and a photo plus a voice clip into a video of that person speaking (fal.ai). Both land in your media library, run on your own accounts, and need the person's consent to animate them.
 - **Music and sound effects**: a music bed made to the video's length and sound effects for its transitions and clicks, from a prompt, on your own ElevenLabs account. Every sound is measured (loudness in LUFS, and where it hits hardest), so an agent sets levels and timing from numbers.
 - **Captions timed to the words**: every voiceover knows when each word is spoken, and a recording or video you upload can be transcribed, so captions land on the voice instead of being guessed.

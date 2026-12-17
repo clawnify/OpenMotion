@@ -8,10 +8,24 @@ import {
   getUploadBytes,
   getUploadBlob,
   deleteUpload,
+  createMultipartUpload,
+  uploadMultipartPart,
+  completeMultipartUpload,
+  abortMultipartUpload,
   makeKey,
 } from "./uploads";
-import { startRender } from "./render";
+import {
+  MAX_PARTS,
+  PART_BYTES,
+  PART_MAX_BYTES,
+  inferMediaType,
+  isSafeUploadKey,
+} from "../shared/upload-plan";
+import { startRender, type RenderAsset, type RenderIO } from "./render";
 import { settle, type RenderJob, type SettleIO } from "./exports";
+import { EXPORT_FORMATS, exportFormatOf } from "../shared/export-format";
+import { graphicOriginOf, graphicStarterHtml, storedOrigin } from "../shared/graphic";
+import { PLACEHOLDER_CSS, TEMPLATES, templateHtml, templateOf } from "../shared/templates";
 import { compositionLength, withLength } from "../shared/length";
 import { type Word, groupWords, parseWords } from "../shared/words";
 import { lintComposition } from "./lint";
@@ -19,7 +33,7 @@ import { googleFontExists } from "./google-fonts";
 import { EMPTY_BRAND, FONT_NAME, HEX, fontFamiliesIn, googleFontsHref, hasBrand, normalHex, type Brand } from "../shared/brand";
 import { z } from "zod";
 import { type ScreenDemoOptions, screenDemoHtml, screenDemoProblems, defaultSeconds, demoSpecOf, fitSeconds, minimumSeconds, replaceDemoSteps, withDemoSpec } from "../shared/screen-demo";
-import { capturePage, outlinePage, getVideoRender, ClawnifyServicesError, type CaptureStep, type CapturedPage } from "@clawnify/services";
+import { capturePage, outlinePage, getVideoRender, stageFile, startVideoRender, ClawnifyServicesError, type CaptureStep, type CapturedPage } from "@clawnify/services";
 import { connect, type ConnectionsEnv, type CredentialBinding } from "@clawnify/connections";
 import { caller, user } from "@clawnify/app";
 import { audioDurationSeconds } from "./audio-duration";
@@ -35,8 +49,33 @@ import {
   soundEffect,
   speak,
   submitAurora,
+  submitLipsync,
   transcribe,
 } from "./providers";
+import {
+  DEFAULT_MAX_SECONDS as LIPSYNC_DEFAULT_MAX_SECONDS,
+  HARD_MAX_SECONDS as LIPSYNC_HARD_MAX_SECONDS,
+  OutputGone as LipsyncOutputGone,
+  baseEdl,
+  costUsd as lipsyncCostUsd,
+  lipsyncAssetName,
+  mp4Seconds,
+  planBase,
+  settle as settleLipsync,
+  type LipsyncJob,
+  type SettleIO as LipsyncIO,
+  type Take,
+} from "./lipsync";
+import {
+  TAKES_PROMPT,
+  TAKES_SCHEMA,
+  jobView as analysisJobView,
+  settle as settleAnalysis,
+  type AnalysisJob,
+  type AnalysisMode,
+  type PollOutcome as AnalysisPollOutcome,
+  type SettleIO as AnalysisIO,
+} from "./analyze";
 import {
   DEFAULT_MAX_SECONDS,
   HARD_MAX_SECONDS,
@@ -91,18 +130,32 @@ interface Composition {
   fps: number;
   created_at: string;
   updated_at: string;
+  /** R2 key of the frame shown behind a graphic in the preview (shared/graphic.ts). */
+  guide_key: string | null;
+  /** JSON {app, path, label}: where a graphic goes back to. */
+  origin: string | null;
+}
+
+/** A composition as the API answers it: its origin read, its guide as a URL. */
+function compOut(row: Composition) {
+  const { guide_key, origin, ...rest } = row;
+  return {
+    ...rest,
+    origin: storedOrigin(origin),
+    guide_url: guide_key ? `/api/uploads/${encodeURIComponent(guide_key)}` : null,
+  };
 }
 
 app.get("/api/compositions", async (c) => {
   const rows = await query<Composition>("SELECT * FROM compositions ORDER BY updated_at DESC");
-  return c.json(rows);
+  return c.json(rows.map(compOut));
 });
 
 // One composition, with what HyperFrames' linter says about it (see lint.ts).
 // The writes answer the same way, so whoever wrote it, the agent or the
 // editor, learns in the same response what will render wrong.
 async function withLint(row: Composition) {
-  return { ...row, lint: await lintComposition(row.html, await loadBrand()) };
+  return { ...compOut(row), lint: await lintComposition(row.html, await loadBrand()) };
 }
 
 app.get("/api/compositions/:id", async (c) => {
@@ -111,13 +164,83 @@ app.get("/api/compositions/:id", async (c) => {
   return c.json(await withLint(row));
 });
 
+// The frame of the shot a graphic goes over, sent inline. Shown behind the
+// canvas in the preview only (shared/graphic.ts).
+const GUIDE = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
+const GUIDE_MAX_BYTES = 6 * 1024 * 1024;
+const GUIDE_EXT: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
+/** The frame rates the render service takes; a graphic for a 25 fps cut renders at the nearest, 24. */
+const RENDER_FPS = [24, 30, 60];
+
+// A video, or with `template` one that starts with its layout set and its
+// places empty (shared/templates.ts), or with width/height/duration a graphic
+// for another app's footage: a transparent canvas of that size, optionally
+// with a guide frame and an origin to send it back to (shared/graphic.ts).
+// OpenVideo calls this through the platform's app proxy.
 app.post("/api/compositions", async (c) => {
-  const b = await c.req.json<Partial<Composition>>();
-  if (!b.name?.trim()) return c.json({ error: "name is required" }, 400);
+  const b = await c.req.json<
+    Partial<Pick<Composition, "name" | "description" | "html" | "fps">> & {
+      width?: number;
+      height?: number;
+      duration?: number;
+      guide?: string;
+      origin?: unknown;
+      template?: string;
+    }
+  >();
+  const template = b.template === undefined ? undefined : templateOf(b.template);
+  if (b.template !== undefined) {
+    if (!template) return c.json({ error: `template must be one of: ${TEMPLATES.map((t) => t.id).join(", ")}` }, 400);
+    if (b.html || b.width !== undefined || b.height !== undefined || b.duration !== undefined) {
+      return c.json({ error: "a template sets its own HTML and size: send template alone, then change the video it makes" }, 400);
+    }
+  }
+  const name = b.name?.trim() || template?.name;
+  if (!name) return c.json({ error: "name is required" }, 400);
+
+  let origin = null;
+  if (b.origin !== undefined) {
+    origin = graphicOriginOf(b.origin);
+    if (!origin) {
+      return c.json({ error: "origin must be { app: <app slug>, path: </a page of that app>, label? }" }, 400);
+    }
+  }
+
+  let html = template ? templateHtml(template, await loadBrand()) : (b.html ?? "");
+  let fps = b.fps ?? 30;
+  const sized = b.width !== undefined || b.height !== undefined || b.duration !== undefined;
+  if (sized) {
+    const ok = (n: unknown, min: number, max: number) => typeof n === "number" && Number.isFinite(n) && n >= min && n <= max;
+    if (!ok(b.width, 16, 4096) || !ok(b.height, 16, 4096) || !Number.isInteger(b.width) || !Number.isInteger(b.height)) {
+      return c.json({ error: "width and height are whole pixels from 16 to 4096" }, 400);
+    }
+    if (!ok(b.duration, 0.1, 600)) return c.json({ error: "duration is seconds, from 0.1 to 600" }, 400);
+    if (!b.html) html = graphicStarterHtml(b.width!, b.height!, b.duration!);
+    fps = RENDER_FPS.reduce((best, f) => (Math.abs(f - fps) < Math.abs(best - fps) ? f : best), 30);
+  }
+
   const id = crypto.randomUUID();
+  let guideKey: string | null = null;
+  if (b.guide !== undefined) {
+    const m = typeof b.guide === "string" ? GUIDE.exec(b.guide) : null;
+    if (!m) return c.json({ error: "guide must be a data:image/jpeg, png or webp;base64 URI" }, 400);
+    // Refuse an oversized guide by its encoded length, before decoding it.
+    if (m[2].length > Math.ceil(GUIDE_MAX_BYTES / 3) * 4) return c.json({ error: "guide can be at most 6 MB" }, 413);
+    let decoded: string;
+    try {
+      decoded = atob(m[2]);
+    } catch {
+      return c.json({ error: "guide is not valid base64" }, 400);
+    }
+    const bytes = Uint8Array.from(decoded, (ch) => ch.charCodeAt(0));
+    if (bytes.byteLength > GUIDE_MAX_BYTES) return c.json({ error: "guide can be at most 6 MB" }, 413);
+    guideKey = `guides/${id}.${GUIDE_EXT[m[1]]}`;
+    await putUpload(guideKey, bytes, m[1]);
+  }
+
   await run(
-    "INSERT INTO compositions (id, name, description, html, fps) VALUES (?, ?, ?, ?, ?)",
-    [id, b.name.trim(), b.description ?? "", b.html ?? "", b.fps ?? 30],
+    "INSERT INTO compositions (id, name, description, html, fps, guide_key, origin) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    [id, name, b.description ?? "", html, fps, guideKey, origin ? JSON.stringify(origin) : null],
   );
   const row = await get<Composition>("SELECT * FROM compositions WHERE id = ?", [id]);
   return c.json(row && (await withLint(row)), 201);
@@ -448,16 +571,18 @@ app.put("/api/compositions/:id", async (c) => {
 });
 
 app.delete("/api/compositions/:id", async (c) => {
+  const row = await get<{ guide_key: string | null }>("SELECT guide_key FROM compositions WHERE id = ?", [c.req.param("id")]);
   await run("DELETE FROM compositions WHERE id = ?", [c.req.param("id")]);
+  if (row?.guide_key) await deleteUpload(row.guide_key);
   return c.json({ ok: true });
 });
 
 // Serve the composition wrapped in a full HTML doc with a preview harness that
 // scales it to fit and loops its GSAP timelines. Loaded by the editor iframe.
 app.get("/api/compositions/:id/preview", async (c) => {
-  const row = await get<Composition>("SELECT html FROM compositions WHERE id = ?", [c.req.param("id")]);
+  const row = await get<Composition>("SELECT html, guide_key FROM compositions WHERE id = ?", [c.req.param("id")]);
   if (!row) return c.text("Not found", 404);
-  return c.html(previewDoc(row.html));
+  return c.html(previewDoc(row.html, row.guide_key ? `/api/uploads/${encodeURIComponent(row.guide_key)}` : null));
 });
 
 // ── Brand ────────────────────────────────────────────────────────────
@@ -557,6 +682,10 @@ interface Asset {
   created_at: string;
   /** JSON word timings (shared/words.ts); null when the asset has none. */
   words?: string | null;
+  /** Media length in seconds, probed at upload; null when unknown. */
+  duration?: number | null;
+  /** Free-text notes about the asset (e.g. visual/gesture cues, or "archive"). */
+  notes?: string | null;
 }
 
 /** One asset as the API shows it: its words as a list. */
@@ -592,10 +721,32 @@ async function measureStored(key: string, size: number) {
  *  long as the transfer, so two uploads of one name would both find it free and
  *  the second would overwrite the first's file. */
 function uploadKey(filename: string): string {
-  const key = makeKey(filename);
+  const key = makeKey(filename).slice(0, 200).replace(/[.-]+$/g, "") || "file";
   const dot = key.lastIndexOf(".");
   const suffix = lower8();
   return dot > 0 ? `${key.slice(0, dot)}-${suffix}${key.slice(dot)}` : `${key}-${suffix}`;
+}
+
+async function registerAsset(opts: {
+  key: string;
+  name: string;
+  contentType: string;
+  size: number;
+  durRaw?: unknown;
+}): Promise<Asset | undefined> {
+  // Client-probed media length (seconds) — see schema note on assets.duration.
+  const dur = Number(opts.durRaw);
+  const duration = Number.isFinite(dur) && dur > 0 ? dur : null;
+
+  // A sound is measured now, so an agent mixing it has its numbers at once.
+  const measure = opts.contentType.startsWith("audio/") ? await measureStored(opts.key, opts.size) : undefined;
+
+  const res = await run(
+    `INSERT INTO assets (key, name, content_type, size, duration, loudness, peak_at, measured_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ${measure === undefined ? "NULL" : "datetime('now')"})`,
+    [opts.key, opts.name, opts.contentType, opts.size, duration, measure?.loudness ?? null, measure?.peak_at ?? null],
+  );
+  return get<Asset>("SELECT * FROM assets WHERE rowid = ?", [res.lastInsertRowid]);
 }
 
 // Upload to the media library, two ways:
@@ -642,21 +793,109 @@ app.post("/api/assets", async (c) => {
 
   const key = uploadKey(name);
   const size = await putUpload(key, body, contentType);
-
-  // Client-probed media length (seconds) — see schema note on assets.duration.
-  const dur = Number(durRaw);
-  const duration = Number.isFinite(dur) && dur > 0 ? dur : null;
-
-  // A sound is measured now, so an agent mixing it has its numbers at once.
-  const measure = contentType.startsWith("audio/") ? await measureStored(key, size) : undefined;
-
-  const res = await run(
-    `INSERT INTO assets (key, name, content_type, size, duration, loudness, peak_at, measured_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ${measure === undefined ? "NULL" : "datetime('now')"})`,
-    [key, name, contentType, size, duration, measure?.loudness ?? null, measure?.peak_at ?? null],
-  );
-  const row = await get<Asset>("SELECT * FROM assets WHERE rowid = ?", [res.lastInsertRowid]);
+  const row = await registerAsset({ key, name, contentType, size, durRaw });
   return c.json(row, 201);
+});
+
+const startMultipartBody = z.object({
+  name: z.string().trim().min(1).max(200),
+  type: z.string().optional(),
+  size: z.number().int().positive().max(PART_BYTES * MAX_PARTS).optional(),
+});
+
+// Open a chunked R2 multipart upload for files larger than the edge Worker's
+// single-request limit.
+app.post("/api/assets/uploads", async (c) => {
+  const parsed = startMultipartBody.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "name is required" }, 400);
+  const { name, type } = parsed.data;
+  const contentType = inferMediaType(name, type);
+  const key = uploadKey(name);
+  const created = await createMultipartUpload(key, contentType);
+  return c.json({ key: created.key, upload_id: created.uploadId, part_size: PART_BYTES }, 201);
+});
+
+function isMissingUploadError(err: unknown): boolean {
+  const msg = String((err as Error)?.message ?? err);
+  return /NoSuchUpload|multipart upload.*not found|does not exist/i.test(msg);
+}
+
+// Upload one part of an open R2 multipart upload.
+app.put("/api/assets/uploads/:key/parts/:partNumber", async (c) => {
+  const key = c.req.param("key");
+  const uploadId = c.req.query("upload_id") || "";
+  const partNumber = Number(c.req.param("partNumber"));
+  if (!isSafeUploadKey(key) || !uploadId || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > MAX_PARTS) {
+    return c.json({ error: "Invalid upload key, upload_id, or part number" }, 400);
+  }
+  const length = Number(c.req.header("Content-Length"));
+  if (!(length > 0)) return c.json({ error: "Send the part with a Content-Length" }, 411);
+  if (length > PART_MAX_BYTES) return c.json({ error: "Part exceeds maximum chunk size" }, 413);
+  const raw = c.req.raw.body;
+  if (!raw) return c.json({ error: "No part data provided" }, 400);
+
+  try {
+    const part = await uploadMultipartPart(key, uploadId, partNumber, raw);
+    return c.json({ part_number: part.partNumber, etag: part.etag });
+  } catch (err) {
+    if (isMissingUploadError(err)) return c.json({ error: "Upload session expired or not found" }, 404);
+    throw err;
+  }
+});
+
+const completeMultipartBody = z.object({
+  upload_id: z.string().min(1),
+  name: z.string().trim().min(1).max(200),
+  type: z.string().optional(),
+  duration: z.number().finite().positive().nullable().optional(),
+  parts: z
+    .array(z.object({ part_number: z.number().int().min(1).max(MAX_PARTS), etag: z.string().min(1) }))
+    .min(1)
+    .max(MAX_PARTS),
+});
+
+// Finalize an R2 multipart upload and add the resulting object to the library.
+app.post("/api/assets/uploads/:key/complete", async (c) => {
+  const key = c.req.param("key");
+  if (!isSafeUploadKey(key)) return c.json({ error: "Invalid upload key" }, 400);
+  const parsed = completeMultipartBody.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "upload_id, name, and parts are required" }, 400);
+
+  const { upload_id, name, type, duration, parts } = parsed.data;
+  const deduped = new Map<number, string>();
+  for (const p of parts) deduped.set(p.part_number, p.etag);
+  const sortedParts = [...deduped.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([partNumber, etag]) => ({ partNumber, etag }));
+
+  let size: number;
+  try {
+    size = await completeMultipartUpload(key, upload_id, sortedParts);
+  } catch (err) {
+    if (isMissingUploadError(err)) {
+      const existing = await get<Asset>("SELECT * FROM assets WHERE key = ?", [key]);
+      if (existing) return c.json(existing, 200);
+      return c.json({ error: "Upload session expired or not found" }, 404);
+    }
+    throw err;
+  }
+
+  const contentType = inferMediaType(name, type);
+  const row = await registerAsset({ key, name, contentType, size, durRaw: duration });
+  return c.json(row, 201);
+});
+
+// Cancel an unfinished R2 multipart upload and discard any uploaded parts.
+app.delete("/api/assets/uploads/:key", async (c) => {
+  const key = c.req.param("key");
+  const uploadId = c.req.query("upload_id") || "";
+  if (!isSafeUploadKey(key) || !uploadId) return c.json({ error: "Invalid upload key or upload_id" }, 400);
+  try {
+    await abortMultipartUpload(key, uploadId);
+  } catch (err) {
+    if (!isMissingUploadError(err)) throw err;
+  }
+  return c.json({ ok: true });
 });
 
 // One asset. A sound from before the app measured sounds is measured on its
@@ -674,18 +913,29 @@ app.get("/api/assets/:id", async (c) => {
   return c.json(assetOut((await get<Asset>("SELECT * FROM assets WHERE id = ?", [row.id]))!));
 });
 
-// Backfill a probed duration onto a legacy asset (self-healing library).
+const assetPatchBody = z
+  .object({
+    duration: z.number().finite().positive().optional(),
+    notes: z.string().max(2000).nullable().optional(),
+  })
+  .strict();
+
+// Backfill a probed duration onto a legacy asset, or update its free-text notes.
 app.patch("/api/assets/:id", async (c) => {
-  const b = await c.req.json<{ duration?: number }>().catch(() => ({}) as { duration?: number });
-  if (typeof b.duration === "number" && Number.isFinite(b.duration) && b.duration > 0) {
-    await run("UPDATE assets SET duration = ? WHERE id = ? AND duration IS NULL", [
-      b.duration,
-      c.req.param("id"),
-    ]);
+  const parsed = assetPatchBody.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "Invalid asset update", problems: problems(parsed.error) }, 422);
+  const b = parsed.data;
+  const id = c.req.param("id");
+  const existing = await get<Asset>("SELECT * FROM assets WHERE id = ?", [id]);
+  if (!existing) return c.json({ error: "Not found" }, 404);
+  if (b.duration !== undefined) {
+    await run("UPDATE assets SET duration = ? WHERE id = ? AND duration IS NULL", [b.duration, id]);
   }
-  const row = await get<Asset>("SELECT * FROM assets WHERE id = ?", [c.req.param("id")]);
-  if (!row) return c.json({ error: "Not found" }, 404);
-  return c.json(assetOut(row));
+  if (b.notes !== undefined) {
+    const trimmed = b.notes === null ? null : b.notes.trim() || null;
+    await run("UPDATE assets SET notes = ? WHERE id = ?", [trimmed, id]);
+  }
+  return c.json(assetOut((await get<Asset>("SELECT * FROM assets WHERE id = ?", [id]))!));
 });
 
 app.delete("/api/assets/:id", async (c) => {
@@ -746,26 +996,27 @@ app.get("/api/uploads/:key{.+}", async (c) => {
 function settleIO(env: Bindings): SettleIO {
   return {
     status: (id) => getVideoRender(servicesEnv(env), id),
-    async keep(url, key) {
+    async keep(url, key, contentType) {
       const res = await fetch(url);
       if (!res.ok || !res.body) throw new Error(`could not fetch the finished render (${res.status})`);
       // R2 streams a body only when its length is known; a signed R2 link says it.
       const length = Number(res.headers.get("content-length"));
       if (length > 0) {
-        await putUpload(key, res.body, "video/mp4");
+        await putUpload(key, res.body, contentType);
         return length;
       }
       const bytes = await res.arrayBuffer();
-      await putUpload(key, bytes, "video/mp4");
+      await putUpload(key, bytes, contentType);
       return bytes.byteLength;
     },
     async asset(key, size, job) {
       // A finished composition is footage. Register it in the media library, so
       // it can be reused and, later, handed to OpenVideo as an editable clip.
       const comp = await get<{ name: string }>("SELECT name FROM compositions WHERE id = ?", [job.composition_id]);
+      const format = EXPORT_FORMATS[exportFormatOf(job.format) ?? "mp4"];
       await run(
-        "INSERT OR IGNORE INTO assets (id, key, name, content_type, size, duration) VALUES (?, ?, ?, 'video/mp4', ?, ?)",
-        [lower16(), key, `${comp?.name ?? "Export"}.mp4`, size, job.seconds],
+        "INSERT OR IGNORE INTO assets (id, key, name, content_type, size, duration) VALUES (?, ?, ?, ?, ?, ?)",
+        [lower16(), key, `${comp?.name ?? "Export"}.${format.ext}`, format.mime, size, job.seconds],
       );
       const row = await get<{ id: string }>("SELECT id FROM assets WHERE key = ?", [key]);
       return row!.id;
@@ -776,6 +1027,28 @@ function settleIO(env: Bindings): SettleIO {
         `UPDATE render_jobs SET ${cols.map((k) => `${k} = ?`).join(", ")}, updated_at = datetime('now') WHERE id = ?`,
         [...cols.map((k) => patch[k as keyof typeof patch] ?? null), id],
       );
+    },
+  };
+}
+
+function renderIO(env: Bindings): RenderIO {
+  return {
+    async stage(asset) {
+      const obj = await getUpload(asset.key);
+      if (!obj) return null;
+      // The R2 body goes on as a stream: never in memory, whatever its size.
+      return stageFile(servicesEnv(env), obj.data, { contentType: asset.content_type, size: obj.size });
+    },
+    async remember(id, staged) {
+      await run("UPDATE assets SET service_key = ?, service_key_expires_at = ? WHERE id = ?", [
+        staged?.key ?? null,
+        staged?.expires_at ?? null,
+        id,
+      ]);
+    },
+    bytes: getUploadBytes,
+    async start(opts) {
+      return (await startVideoRender(servicesEnv(env), opts)).job_id;
     },
   };
 }
@@ -816,8 +1089,12 @@ app.get("/api/renders/:id", async (c) => {
   return c.json(await look(row, settleIO(c.env)));
 });
 
+// { composition_id, format? }: mp4 (the default), or webm / mov with alpha
+// for a graphic to lay over footage (shared/export-format.ts).
 app.post("/api/renders", async (c) => {
-  const { composition_id } = await c.req.json<{ composition_id: string }>();
+  const { composition_id, format: asked } = await c.req.json<{ composition_id: string; format?: string }>();
+  const format = exportFormatOf(asked ?? "mp4");
+  if (!format) return c.json({ error: `format must be one of ${Object.keys(EXPORT_FORMATS).join(", ")}` }, 400);
   const comp = await get<Composition>("SELECT * FROM compositions WHERE id = ?", [composition_id]);
   if (!comp) return c.json({ error: "Composition not found" }, 404);
 
@@ -828,28 +1105,37 @@ app.post("/api/renders", async (c) => {
     );
   }
 
-  // Stated on the root, so the MP4 is as long as the preview and the timeline
-  // say (see shared/length.ts).
+  // Stated on the root, so the export is as long as the preview and the
+  // timeline say (see shared/length.ts).
   const html = withLength(comp.html);
   const res = await run(
-    "INSERT INTO render_jobs (composition_id, status, seconds) VALUES (?, 'rendering', ?)",
-    [composition_id, compositionLength(html)],
+    "INSERT INTO render_jobs (composition_id, status, seconds, format) VALUES (?, 'rendering', ?, ?)",
+    [composition_id, compositionLength(html), format],
   );
   const jobId = res.lastInsertRowid as number;
 
   try {
-    const assets = await query<Asset>("SELECT key FROM assets");
-    const serviceJobId = await startRender(servicesEnv(c.env), {
+    const assets = await query<RenderAsset>(
+      "SELECT id, key, content_type, size, service_key, service_key_expires_at FROM assets",
+    );
+    const serviceJobId = await startRender(renderIO(c.env), {
       html,
       fps: comp.fps,
       assets,
-      filename: `${makeKey(comp.name)}.mp4`,
+      filename: `${makeKey(comp.name)}.${EXPORT_FORMATS[format].ext}`,
+      format,
     });
     await run("UPDATE render_jobs SET service_job_id = ? WHERE id = ?", [serviceJobId, jobId]);
   } catch (err) {
+    // startRender already staged a stale copy again. A staged file the service
+    // still cannot find is named, where its own message does not say which.
+    const gone = err instanceof ClawnifyServicesError && err.code === "staged_file_missing" ? err.body?.path : undefined;
+    const message = typeof gone === "string" && gone
+      ? `The render service is missing its copy of ${gone}. Try exporting again.`
+      : String(err instanceof Error ? err.message : err);
     await run(
       "UPDATE render_jobs SET status = 'failed', error = ?, updated_at = datetime('now') WHERE id = ?",
-      [String(err instanceof Error ? err.message : err).slice(0, 1000), jobId],
+      [message.slice(0, 1000), jobId],
     );
   }
 
@@ -1285,6 +1571,435 @@ app.get("/api/presenters/:id", async (c) => {
   return c.json(await lookPresenter(row, c.env));
 });
 
+// ── lip sync ─────────────────────────────────────────────────────────
+
+const lipsyncTake = z
+  .object({
+    asset_id: z.string().min(1),
+    /** Offset into the take in seconds (default 0). */
+    start: z.number().finite().min(0).optional(),
+    /** Maximum seconds to use from this take (default: all usable footage from start). */
+    duration: z.number().finite().min(0.5).optional(),
+  })
+  .strict();
+
+const lipsyncBody = z
+  .object({
+    /** The person's own recorded takes (media-library videos, with sound), used in this order. */
+    take_asset_ids: z.array(z.string().min(1)).min(1).max(20).optional(),
+    /** Takes with optional per-take start offset and duration trims (in seconds), used in this order. */
+    takes: z.array(lipsyncTake).min(1).max(20).optional(),
+    /** The new voice: a media-library MP3 or WAV, e.g. from POST /api/speech. */
+    audio_asset_id: z.string().min(1),
+    /** Which part of a wide take stays in the vertical frame: 0 left, 0.5 middle, 1 right. */
+    anchor_x: z.number().min(0).max(1).default(0.5),
+    /** Longest voice clip accepted, in seconds. Longer is refused before anything is spent. */
+    max_seconds: z.number().int().min(1).max(LIPSYNC_HARD_MAX_SECONDS).default(LIPSYNC_DEFAULT_MAX_SECONDS),
+    /** Confirms the person in the takes agreed to be lip-synced. Recorded with the job. */
+    consent: z.literal(true, { errorMap: () => ({ message: "must be true: the person in the takes agreed to be lip-synced" }) }),
+    name: z.string().min(1).max(200).optional(),
+  })
+  .strict()
+  .refine((b) => Boolean(b.take_asset_ids) !== Boolean(b.takes), {
+    message: "Provide either take_asset_ids or takes (not both).",
+  });
+
+/** A staged copy is reused while it has this long left; the edit reads it within minutes. */
+const STAGE_REUSE_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * An asset's staged copy at Clawnify Services ("file:stage/..."), uploaded
+ * once and reused while it lasts (assets.service_key is the cache).
+ */
+async function stagedSrc(env: Bindings, asset: Asset): Promise<string> {
+  const row = await get<{ service_key: string | null; service_key_expires_at: string | null }>(
+    "SELECT service_key, service_key_expires_at FROM assets WHERE id = ?",
+    [asset.id],
+  );
+  if (row?.service_key && row.service_key_expires_at && Date.parse(row.service_key_expires_at) - Date.now() > STAGE_REUSE_MS) {
+    return `file:${row.service_key}`;
+  }
+  const file = await getUpload(asset.key);
+  if (!file) throw new Error(`${asset.name} is missing from storage`);
+  const staged = await stageFile(servicesEnv(env), file.data, { contentType: file.contentType, size: file.size });
+  await run("UPDATE assets SET service_key = ?, service_key_expires_at = ? WHERE id = ?", [
+    staged.key,
+    staged.expires_at,
+    asset.id,
+  ]);
+  return staged.src;
+}
+
+/** One call to Clawnify Services, for the routes the SDK has no function for. */
+async function services<T>(env: Bindings, path: string, body?: unknown): Promise<T> {
+  const base = (env.SERVICES_URL || "https://services.clawnify.com").replace(/\/+$/, "");
+  const res = await fetch(`${base}${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { Authorization: `Bearer ${env.CLAWNIFY_TOKEN}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const json = (await res.json().catch(() => ({}))) as T & { error?: string; detail?: string };
+  if (!res.ok) throw new ClawnifyServicesError(`${json.error ?? res.status}: ${json.detail ?? ""}`.trim(), { status: res.status });
+  return json;
+}
+
+// The person's own takes + a voice clip -> the takes saying the new words.
+// Answers 202 with the job; GET /api/lipsync/:id finishes it.
+app.post("/api/lipsync", async (c) => {
+  const parsed = lipsyncBody.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "Invalid lip sync request", problems: problems(parsed.error) }, 422);
+  const b = parsed.data;
+  if (!c.env.CLAWNIFY_TOKEN) {
+    return c.json({ error: "Lip sync needs Clawnify Services to cut the takes (missing CLAWNIFY_TOKEN). It runs on deployed apps." }, 503);
+  }
+
+  const requestedTakes: Array<{ asset_id: string; start?: number; duration?: number }> =
+    b.takes ?? b.take_asset_ids!.map((asset_id) => ({ asset_id }));
+  const assetCache = new Map<string, Asset>();
+  const takes: Array<{ asset: Asset; start?: number; maxDuration?: number }> = [];
+  for (const reqTake of requestedTakes) {
+    let a = assetCache.get(reqTake.asset_id);
+    if (!a) {
+      const row = await get<Asset>("SELECT * FROM assets WHERE id = ?", [reqTake.asset_id]);
+      if (!row) {
+        const field = b.takes ? "takes" : "take_asset_ids";
+        return c.json({ error: `${field}: no such asset ${reqTake.asset_id}` }, 404);
+      }
+      if (!row.content_type.startsWith("video/")) return c.json({ error: `${row.name} is not a video.` }, 422);
+      if (!(Number(row.duration) > 0)) {
+        return c.json({ error: `${row.name} has no known length. Upload it again from the editor, which measures it.` }, 422);
+      }
+      a = row;
+      assetCache.set(reqTake.asset_id, row);
+    }
+    takes.push({ asset: a, start: reqTake.start, maxDuration: reqTake.duration });
+  }
+  const audio = await get<Asset>("SELECT * FROM assets WHERE id = ?", [b.audio_asset_id]);
+  if (!audio) return c.json({ error: "audio_asset_id: no such asset" }, 404);
+  const audioBytes = await getUploadBytes(audio.key);
+  if (!audioBytes) return c.json({ error: "The voice clip is missing from storage." }, 404);
+  const seconds = audioDurationSeconds(new Uint8Array(audioBytes));
+  if (seconds === null) return c.json({ error: "The voice clip must be MP3 or WAV." }, 422);
+  if (seconds > b.max_seconds) {
+    return c.json(
+      {
+        error:
+          `The voice clip runs ${Math.round(seconds)} s, over max_seconds (${b.max_seconds}); ` +
+          `it would cost about $${lipsyncCostUsd(seconds).toFixed(2)} at fal.ai. Raise max_seconds if that is intended.`,
+        audio_seconds: seconds,
+      },
+      422,
+    );
+  }
+
+  // Everything that can refuse does so before anything is spent.
+  const plan = planBase(
+    takes.map((t) => ({
+      id: t.asset.id,
+      name: t.asset.name,
+      duration: Number(t.asset.duration),
+      trimStart: t.start,
+      maxDuration: t.maxDuration,
+    })),
+    seconds,
+  );
+  if ("error" in plan) return c.json({ error: plan.error, audio_seconds: seconds }, 422);
+  const key = await providerKey(c.env, "falai");
+  if (!key) return c.json(notConnected(c.env, "falai"), 409);
+
+  let edit: { job_id: string };
+  let voiceSrc: string;
+  try {
+    const usedIds = [...new Set(plan.pieces.map((p) => takes[p.index].asset.id))];
+    const srcsById = new Map<string, string>();
+    for (const assetId of usedIds) srcsById.set(assetId, await stagedSrc(c.env, assetCache.get(assetId)!));
+    voiceSrc = await stagedSrc(c.env, audio);
+    const staged: Take[] = takes.map((t) => ({
+      id: t.asset.id,
+      name: t.asset.name,
+      src: srcsById.get(t.asset.id) ?? "",
+      duration: Number(t.asset.duration),
+    }));
+    edit = await services<{ job_id: string }>(c.env, "/video/edit", {
+      edl: baseEdl(staged, plan.pieces, b.anchor_x),
+      async: true,
+      expires_in: 3600,
+      filename: "lipsync-base.mp4",
+    });
+  } catch (err) {
+    if (err instanceof ClawnifyServicesError) return c.json({ error: `Clawnify Services: ${err.message}` }, 502);
+    throw err;
+  }
+
+  const id = crypto.randomUUID();
+  const who = user(c);
+  await run(
+    `INSERT INTO lipsync_jobs (id, name, take_asset_ids, audio_asset_id, audio_seconds, estimated_cost_usd,
+       voice_src, edit_job_id, consent_by, consent_caller, consent_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
+    [
+      id,
+      b.name ?? audio.name.replace(/\.[^.]+$/, ""),
+      JSON.stringify(plan.pieces.map((p) => takes[p.index].asset.id)),
+      audio.id,
+      seconds,
+      lipsyncCostUsd(seconds),
+      voiceSrc,
+      edit.job_id,
+      who?.email ?? null,
+      caller(c),
+    ],
+  );
+  return c.json(await get<LipsyncJob>("SELECT * FROM lipsync_jobs WHERE id = ?", [id]), 202);
+});
+
+/** Up to this many bytes from each end of a finished clip are read for its length. */
+const MP4_PROBE_BYTES = 1024 * 1024;
+
+function lipsyncIO(env: Bindings, falKey: string): LipsyncIO {
+  return {
+    async edit(job) {
+      const r = await services<{ status: string; url?: string; detail?: string; error?: string }>(
+        env,
+        `/video/edit/${encodeURIComponent(job.edit_job_id)}`,
+      );
+      if (r.status === "done" && r.url) return { state: "done", url: r.url };
+      if (r.status === "failed") return { state: "failed", error: (r.detail ?? r.error ?? "unknown").slice(-500) };
+      return { state: "running" };
+    },
+    async voiceUrl(job) {
+      return (await services<{ url: string }>(env, "/files/presign", { src: job.voice_src, expires_in: 3600 })).url;
+    },
+    submit: (videoUrl, audioUrl) => submitLipsync(falKey, { videoUrl, audioUrl }),
+    status: (job) => falStatus(falKey, job.fal_status_url!),
+    result: (job) => falResult(falKey, job.fal_response_url!),
+    async keep(url, key) {
+      const res = await fetch(url);
+      if (!res.ok && !isTransient(res.status)) throw new LipsyncOutputGone(`fal.ai answered ${res.status} for the video`);
+      if (!res.ok || !res.body) throw new Error(`could not fetch the finished video from fal.ai (${res.status})`);
+      const length = Number(res.headers.get("content-length"));
+      const size = length > 0 ? await putUpload(key, res.body, "video/mp4") : await putUpload(key, await res.arrayBuffer(), "video/mp4");
+      const head = await getUploadRange(key, 0, Math.min(size, MP4_PROBE_BYTES));
+      const tail = size > MP4_PROBE_BYTES ? await getUploadRange(key, size - MP4_PROBE_BYTES, MP4_PROBE_BYTES) : null;
+      const bytes = async (r: typeof head) => (r ? new Uint8Array(await new Response(r.data).arrayBuffer()) : new Uint8Array());
+      return { size, seconds: mp4Seconds(await bytes(head), await bytes(tail)) };
+    },
+    discard: (job) => deleteFalOutput(falKey, job.fal_request_id!),
+    async asset(key, size, job) {
+      // The clip speaks the voice from its first frame, so the voice's word
+      // timings are the clip's (captions).
+      await run(
+        `INSERT OR IGNORE INTO assets (id, key, name, content_type, size, duration, words)
+         VALUES (?, ?, ?, 'video/mp4', ?, ?, (SELECT words FROM assets WHERE id = ?))`,
+        [lower16(), key, lipsyncAssetName(job.name), size, job.audio_seconds, job.audio_asset_id],
+      );
+      const row = await get<{ id: string }>("SELECT id FROM assets WHERE key = ?", [key]);
+      return row!.id;
+    },
+    async update(id, patch) {
+      const cols = Object.keys(patch);
+      await run(
+        `UPDATE lipsync_jobs SET ${cols.map((k) => `${k} = ?`).join(", ")}, updated_at = datetime('now') WHERE id = ?`,
+        [...cols.map((k) => patch[k as keyof typeof patch] ?? null), id],
+      );
+    },
+  };
+}
+
+/** A lip sync brought up to date, as stored. Without a fal.ai key it is shown as it was. */
+async function lookLipsync(row: LipsyncJob, env: Bindings) {
+  if (row.status === "completed" || row.status === "failed") return row;
+  const key = await providerKey(env, "falai");
+  if (!key || !env.CLAWNIFY_TOKEN) return row;
+  let out;
+  try {
+    out = await settleLipsync(row, lipsyncIO(env, key));
+  } catch (err) {
+    // A step failed this time (submitting to fal, copying the result). The
+    // job keeps its status and the next look tries again.
+    console.error(err);
+    return row;
+  }
+  if (out.status === row.status && out.status !== "syncing") return out;
+  const stored = await get<LipsyncJob>("SELECT * FROM lipsync_jobs WHERE id = ?", [row.id]);
+  return stored ? { ...stored, ...("phase" in out ? { phase: out.phase } : {}) } : out;
+}
+
+// Newest first. ?before=<id of the last job on the page> pages back.
+app.get("/api/lipsync", async (c) => {
+  const limit = Math.min(Math.max(Number(c.req.query("limit")) || 20, 1), 100);
+  const before = c.req.query("before");
+  const after = before
+    ? await get<{ created_at: string; id: string }>("SELECT created_at, id FROM lipsync_jobs WHERE id = ?", [before])
+    : null;
+  if (before && !after) return c.json({ error: "before: no such lip sync" }, 404);
+  const rows = await query<LipsyncJob>(
+    `SELECT * FROM lipsync_jobs ${after ? "WHERE created_at < ? OR (created_at = ? AND id < ?)" : ""}
+     ORDER BY created_at DESC, id DESC LIMIT ?`,
+    after ? [after.created_at, after.created_at, after.id, limit] : [limit],
+  );
+  return c.json(await Promise.all(rows.map((r) => lookLipsync(r, c.env))));
+});
+
+app.get("/api/lipsync/:id", async (c) => {
+  const row = await get<LipsyncJob>("SELECT * FROM lipsync_jobs WHERE id = ?", [c.req.param("id")]);
+  if (!row) return c.json({ error: "Not found" }, 404);
+  return c.json(await lookLipsync(row, c.env));
+});
+
+// ── video analysis ───────────────────────────────────────────────────
+
+const analyzeBody = z
+  .object({
+    mode: z.enum(["takes", "general"]).optional(),
+    prompt: z.string().min(1).max(20_000).optional(),
+    window: z
+      .object({
+        start: z.number().finite().min(0),
+        end: z.number().finite().positive(),
+      })
+      .strict()
+      .refine((w) => w.end > w.start, { message: "end must be greater than start" })
+      .optional(),
+    fps: z.number().finite().min(0.1).max(2).optional(),
+    save_notes: z.boolean().optional(),
+  })
+  .strict();
+
+function analysisIO(env: Bindings): AnalysisIO {
+  return {
+    async poll(serviceJobId): Promise<AnalysisPollOutcome> {
+      const r = await services<{ status: string; result?: unknown; detail?: string; error?: string }>(
+        env,
+        `/video/analyze/${encodeURIComponent(serviceJobId)}`,
+      );
+      if (r.status === "done") return { status: "done", result: r.result };
+      if (r.status === "failed") return { status: "failed", detail: r.detail ?? r.error ?? "Video analysis failed." };
+      return { status: "running" };
+    },
+    async existingNotes(assetId) {
+      const row = await get<{ notes: string | null }>("SELECT notes FROM assets WHERE id = ?", [assetId]);
+      return row?.notes ?? null;
+    },
+    async saveNotes(assetId, notes) {
+      await run("UPDATE assets SET notes = ? WHERE id = ?", [notes, assetId]);
+    },
+    async update(id, patch) {
+      const sets: string[] = [];
+      const args: unknown[] = [];
+      for (const [k, v] of Object.entries(patch)) {
+        sets.push(`${k} = ?`);
+        args.push(v);
+      }
+      if (!sets.length) return;
+      args.push(id);
+      await run(`UPDATE analysis_jobs SET ${sets.join(", ")}, updated_at = datetime('now') WHERE id = ?`, args);
+    },
+  };
+}
+
+async function lookAnalysis(row: AnalysisJob, env: Bindings) {
+  if (row.status === "completed" || row.status === "failed") return analysisJobView(row);
+  if (!env.CLAWNIFY_TOKEN) return analysisJobView(row);
+  let out;
+  try {
+    out = await settleAnalysis(row, analysisIO(env));
+  } catch (err) {
+    console.error(err);
+    return analysisJobView(row, "running");
+  }
+  if (out.status === row.status) return out;
+  const stored = await get<AnalysisJob>("SELECT * FROM analysis_jobs WHERE id = ?", [row.id]);
+  return stored ? analysisJobView(stored) : out;
+}
+
+// Watch a video asset visually via Clawnify Services (/video/analyze).
+// Default mode "takes" indexes gestures, expressions, framing, and motion energy
+// and writes a compact beat map into assets.notes (preserving leading [tags]).
+app.post("/api/assets/:id/analyze", async (c) => {
+  const rawBody = await c.req.json().catch(() => ({}));
+  const parsed = analyzeBody.safeParse(rawBody ?? {});
+  if (!parsed.success) return c.json({ error: "Invalid analysis request", problems: problems(parsed.error) }, 422);
+  const b = parsed.data;
+  if (!c.env.CLAWNIFY_TOKEN) {
+    return c.json({ error: "Video analysis needs Clawnify Services (missing CLAWNIFY_TOKEN). It runs on deployed apps." }, 503);
+  }
+
+  const asset = await get<Asset>("SELECT * FROM assets WHERE id = ?", [c.req.param("id")]);
+  if (!asset) return c.json({ error: "Not found" }, 404);
+  if (!asset.content_type.startsWith("video/")) return c.json({ error: `${asset.name} is not a video.` }, 422);
+  if (!(Number(asset.duration) > 0)) {
+    return c.json({ error: `${asset.name} has no known length. Upload it again from the editor, which measures it.` }, 422);
+  }
+
+  const mode: AnalysisMode = b.mode ?? (b.prompt ? "general" : "takes");
+  if (mode === "general" && !b.prompt) {
+    return c.json({ error: "prompt is required when mode is 'general'" }, 422);
+  }
+  const prompt = mode === "takes" ? (b.prompt ? `${TAKES_PROMPT}\n\nExtra focus: ${b.prompt}` : TAKES_PROMPT) : b.prompt!;
+  const saveNotes = b.save_notes ?? mode === "takes";
+
+  const startRemote = async (src: string) =>
+    services<{ job_id: string; status: string }>(c.env, "/video/analyze", {
+      source: src,
+      duration: Number(asset.duration),
+      prompt,
+      ...(mode === "takes" ? { schema: TAKES_SCHEMA } : {}),
+      ...(b.window ? { window: b.window } : {}),
+      ...(b.fps !== undefined ? { fps: b.fps } : { fps: 1 }),
+    });
+
+  let remote: { job_id: string; status: string };
+  try {
+    const src = await stagedSrc(c.env, asset);
+    try {
+      remote = await startRemote(src);
+    } catch (err) {
+      // Staged copy expired early at the service: clear cached pointer and re-stage once.
+      if (err instanceof ClawnifyServicesError && err.status === 404) {
+        await run("UPDATE assets SET service_key = NULL, service_key_expires_at = NULL WHERE id = ?", [asset.id]);
+        const freshSrc = await stagedSrc(c.env, asset);
+        remote = await startRemote(freshSrc);
+      } else {
+        throw err;
+      }
+    }
+  } catch (err) {
+    if (err instanceof ClawnifyServicesError) {
+      const status = err.status === 402 || err.status === 413 || err.status === 422 ? err.status : 502;
+      return c.json({ error: `Clawnify Services: ${err.message}` }, status);
+    }
+    throw err;
+  }
+
+  const id = crypto.randomUUID();
+  await run(
+    `INSERT INTO analysis_jobs (id, asset_id, mode, prompt, save_notes, service_job_id)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [id, asset.id, mode, prompt, saveNotes ? 1 : 0, remote.job_id],
+  );
+  const created = await get<AnalysisJob>("SELECT * FROM analysis_jobs WHERE id = ?", [id]);
+  return c.json(created ? analysisJobView(created, "running") : { id, status: "analyzing" }, 202);
+});
+
+app.get("/api/analyses", async (c) => {
+  const limit = Math.min(Math.max(Number(c.req.query("limit")) || 20, 1), 100);
+  const assetId = c.req.query("asset_id");
+  const rows = assetId
+    ? await query<AnalysisJob>(
+        "SELECT * FROM analysis_jobs WHERE asset_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+        [assetId, limit],
+      )
+    : await query<AnalysisJob>("SELECT * FROM analysis_jobs ORDER BY created_at DESC, id DESC LIMIT ?", [limit]);
+  return c.json(await Promise.all(rows.map((r) => lookAnalysis(r, c.env))));
+});
+
+app.get("/api/analyses/:id", async (c) => {
+  const row = await get<AnalysisJob>("SELECT * FROM analysis_jobs WHERE id = ?", [c.req.param("id")]);
+  if (!row) return c.json({ error: "Not found" }, 404);
+  return c.json(await lookAnalysis(row, c.env));
+});
+
 function problems(error: z.ZodError): string[] {
   return error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`);
 }
@@ -1301,7 +2016,16 @@ function lower8(): string {
     .join("");
 }
 
-function previewDoc(html: string): string {
+/**
+ * `guideUrl`: a graphic's guide frame (shared/graphic.ts), drawn behind the
+ * canvas at its size. It sits outside the composition, so a render never
+ * includes it.
+ *
+ * The empty places of a template (shared/templates.ts) are drawn here too, by
+ * a style in the head: an empty `data-placeholder` element is all the document
+ * holds, so a render shows nothing there.
+ */
+function previewDoc(html: string, guideUrl: string | null = null): string {
   // Master-clock harness: one playhead drives every GSAP timeline so the editor's
   // timeline view stays in sync. Talks to the parent via postMessage:
   //   parent → iframe: { target:'hf-preview', type:'seek'|'play'|'pause', t }
@@ -1344,10 +2068,13 @@ function previewDoc(html: string): string {
       var w = +(root.dataset.width || 1920), h = +(root.dataset.height || 1080);
       root.style.width = w + 'px'; root.style.height = h + 'px';
       root.style.position = 'relative'; root.style.transformOrigin = 'top left';
+      var guide = document.getElementById('om-guide');
+      if (guide) { guide.style.width = w + 'px'; guide.style.height = h + 'px'; }
       var fit = function () {
         var s = Math.min(innerWidth / w, innerHeight / h);
         var tx = (innerWidth - w * s) / 2, ty = (innerHeight - h * s) / 2;
         root.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + s + ')';
+        if (guide) guide.style.transform = root.style.transform;
       };
       fit(); addEventListener('resize', fit);
       var hold = document.getElementById('om-unfitted'); if (hold) hold.remove();
@@ -1443,7 +2170,9 @@ function previewDoc(html: string): string {
 ${fonts}
 <style>html,body{margin:0;padding:0;background:#000;overflow:hidden}</style>
 <style id="om-unfitted">body > [data-composition-id]{opacity:0}</style>
+<style id="om-places">${PLACEHOLDER_CSS}</style>
 </head><body>
+${guideUrl ? `<img id="om-guide" src="${guideUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}" alt="" style="position:absolute;left:0;top:0;transform-origin:top left;object-fit:cover;pointer-events:none" />` : ""}
 ${rewritten}
 <script>${harness}</script>
 </body></html>`;

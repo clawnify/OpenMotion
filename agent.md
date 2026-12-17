@@ -28,6 +28,10 @@ The app opens the chat with a draft the user sends:
   only if they asked for a file (see Exporting). If the brief names a link to
   a web app and asks for a demo, walkthrough or screen recording of it, follow
   "Product demos of a web app".
+- From a template: `In the OpenMotion video "<name>", a template with empty
+  places for a demo recording and for me: …`. The video is already made and
+  open, and its places are empty. Fill them as "Templates" says; do not make
+  another video.
 - From the editor: `In the OpenMotion video "<name>": …`, sometimes naming a
   clip and its start time. The chat context carries the open video as a record
   of type `composition` with its `id`. Change that composition with
@@ -172,10 +176,33 @@ Media the user uploads lives in the **Media library** and is referenced from the
 HTML by path: `assets/<key>`. Reference it as `<img src="assets/logo.png">` or
 `<video src="assets/demo.mp4">`. At render time the app automatically ships only
 the assets your HTML actually references — you don't attach them manually.
+Images, video and sound of any size the library took are fine: the app hands
+them to the render service once and reuses that copy for about 30 days. Other
+files (an SVG, a font) go with each export and must stay under 20 MB together.
+An export takes up to 20 distinct files, and one that is gone from the library
+fails the export with its name: upload it again, or take it out of the HTML.
 
 To list what's available: `GET /api/assets` → `[{ id, key, name, content_type,
-duration }]`. A sound also carries `loudness` and `peak_at` (see Music and sound
-effects).
+duration, notes }]`. A sound also carries `loudness` and `peak_at` (see Music and
+sound effects). `PATCH /api/assets/{id}` with `{ notes: "..." }` (or `null` to
+clear) attaches free-text notes to any asset — useful for tagging recorded takes
+with visual/gesture cues or marking older takes as archived.
+
+**Visual video analysis (indexing takes or inspecting clips):**
+`POST /api/assets/{id}/analyze` watches a video visually via Clawnify Services
+(uses org credits, no extra API keys, works on staged videos up to 30 min / 500 MB)
+and returns `202 { id, status: "analyzing" }`. Poll `GET /api/analyses/{id}`
+every ~15–30 seconds until `completed` or `failed`.
+- Default (`mode: "takes"`, `save_notes: true`): segments a recorded talking-head
+  take by visual look, hand gestures, facial expression, framing, and motion
+  energy (`low` / `medium` / `high`), returns structured `beats` with numeric
+  `start_seconds` / `end_seconds`, and writes a compact beat map into
+  `assets.notes` (preserving any leading `[tag]` markers). Pair those exact
+  timestamps with `POST /api/lipsync { takes: [{ asset_id, start, duration }] }`
+  so a single raw recording can be sliced directly without manual pre-cutting.
+- Ad-hoc question (`{ prompt: "When does the pricing modal open?", save_notes: false }`):
+  answers timing/visual questions on any screen recording or b-roll clip without
+  overwriting `assets.notes`. Optional `window: { start, end }` and `fps` (0.1–2).
 Use the exact `key` in `assets/<key>`. You can upload too: a multipart
 `POST /api/assets` with the file in the field `file` (and `duration` in seconds
 for a video or sound, when you know it), up to 30 MB. A bigger file goes as the
@@ -213,6 +240,57 @@ frame, so the preview shows the frame the render will. Give a video clip a
 `data-duration` (shorter trims it, longer holds its last frame) so it counts
 toward the composition's length.
 
+## Templates
+
+A template is a video that starts with its **layout set and its places
+empty**: the shape, where things go, nothing in them. The user starts one from
+**New video > Templates**; you make one with `POST /api/compositions
+{ "template": "<id>" }` (a `name` is optional: it defaults to the template's).
+Then you fill it, with as many clips as the video needs: one, or several in a
+row, a voice, captions, music. A template is a start, not a form: change
+anything.
+
+| id | Shape | Layout |
+|---|---|---|
+| `avatar-demo-split` | 1080x1920 | The demo in the top half, the person in the bottom half. |
+| `avatar-demo-circle` | 1080x1920 | The demo full frame, the person in a ringed circle at the bottom right. |
+
+Each place is a **pane**: a `data-slot` container that sets the size and the
+crop (`demo`, `avatar`), with an empty marker in it
+(`<div data-placeholder="Demo recording"></div>`, a direct child of the pane).
+The editor's preview draws
+the marker as a dashed box with that name and hides it once the pane holds a
+clip; the document itself draws nothing, so an export never shows it. To fill
+a place:
+
+1. Put the clips in the pane. The marker needs no clean-up: it hides itself in
+   the preview and is an empty element in the video (delete it if you like).
+2. Put the clips **inside the pane**, each `position:absolute;inset:0;width:100%;
+   height:100%;object-fit:cover` (`contain` shows a landscape recording whole),
+   with its own `data-start`, `data-duration` and a `data-track-index` shared
+   by clips that follow each other. A pane crops every clip in it: the halves
+   of a split, the circle. Several clips in a row are several `<video>`
+   elements with consecutive `data-start`s.
+3. A person's video is a muted `<video>` plus an `<audio>` of the same file
+   (see Embedding the user's media): the sound is theirs. A demo recording
+   stays muted.
+4. Set the root's `data-duration` to the video's length (a template starts at
+   10 s). A clip's `data-duration` longer than its file holds the file's last
+   frame, shorter trims it. A place left unfilled exports as an empty pane (the
+   circle's ring, shadow and fill stay), so fill both places, or delete the pane you
+   do not use.
+5. Captions go over the seam of a split, or above the circle, from
+   `GET /api/assets/{voice}/captions` (see Captions from the voice). Keep them
+   out of the person's face.
+
+Set a person's crop with `object-position` (`50% 50%` centres a face that
+sits mid-frame). If the person's voice or face is AI-made, show it on screen
+(see Voiceovers and presenters, "Say it is generated"). A template adds no
+label, chip or caption of its own.
+
+The pane's size is percent for a split, so a changed format keeps it split;
+the circle is pixels, so size it again after a change of format.
+
 ## Voiceovers and presenters (generated)
 
 Two things the app can make for the user, on their own accounts (each bills
@@ -237,9 +315,32 @@ and a **presenter**, a photo of a person animated to speak a voice clip
   video) or `failed` (read `error`). Then use it as the `clip` of a screen
   demo's `pip` or `split` layout, or as a video clip of its own.
 
-**Consent.** Send `consent: true` only when the person in the photo is the
-user, or the user says that person agreed to be animated. Never for anyone
-else, a public figure included. The app records who confirmed it, and when.
+- **Lip sync (the person's own footage):** `POST /api/lipsync {
+  take_asset_ids, audio_asset_id, consent: true }` — or pass
+  `takes: [{ asset_id, start?, duration? }]` instead of `take_asset_ids` to trim
+  each take to exact sentence/word timings (in seconds) or slice multiple windows
+  from one master recording (optional `anchor_x` 0-1 for which part of a wide
+  take stays in the vertical frame, `max_seconds`, `name`). The takes are videos
+  the user recorded of themselves talking (with sound: the model refuses a silent
+  video), used in the order given; the voice is any MP3/WAV asset, usually from
+  `/api/speech` in their cloned voice. Generate the voice first when aligning
+  gestures to specific lines so you can size each take's `duration` from its
+  `words` timestamps. The app cuts the takes into one vertical track as long as
+  the voice, then fal.ai reshapes only the mouth, so the result is their real
+  face and movement saying the new words. **Prefer it to a presenter whenever
+  the user has takes**: it looks like them; a presenter invents the motion. Takes
+  shorter in total than the voice are refused before anything is spent (record a
+  longer take or split the script); it never loops or cuts the voice. It answers
+  202, `status: "editing"`; check `GET /api/lipsync/{id}` after about a minute,
+  then every 30 seconds, through `syncing` to `completed` (`asset_id` is the
+  clip) or `failed` (`error`). A `warning` on a completed clip means its length
+  is off the voice's: watch it before using it. Needs Clawnify Services (it runs
+  on deployed apps).
+
+**Consent.** Send `consent: true` only when the person in the photo or the
+takes is the user, or the user says that person agreed to be animated or
+lip-synced. Never for anyone else, a public figure included. The app records
+who confirmed it, and when.
 
 **Cost: ask first.** fal.ai bills the user per second of video, rounded up:
 about $0.07 at 480p and $0.14 at 720p. Before `POST /api/presenters`, tell the
@@ -247,11 +348,13 @@ user what it will cost (the voice clip's `duration` from `GET /api/assets`,
 times that rate) and wait for a yes. Voice clips over `max_seconds` (60 unless
 raised, at most 300) are refused before anything is spent, with what they would
 cost: raise `max_seconds` only when the user has agreed to that length and
-price.
+price. Lip sync is about $0.10 a second (`estimated_cost_usd` on the job, plus
+the cut on Clawnify Services); ask the same way before `POST /api/lipsync`.
 
-**Say it is generated.** A presenter is an AI-generated likeness (its library
-name ends in "(AI presenter)"). Wherever the video is published, say so, for
-example a caption "AI-generated presenter" in the video or in the post.
+**Say it is generated.** A presenter or a lip-synced clip is an AI-generated
+likeness (library names end in "(AI presenter)" or "(AI generated)"). Wherever
+the video is published, say so, for example a caption "AI-generated" in the
+video or in the post, and switch on the platform's own AI label.
 
 **Not connected:** a 409 names the missing service. On Clawnify the user
 connects fal.ai or ElevenLabs under Integrations; self-hosted, the app reads
@@ -582,7 +685,7 @@ captions only to a demo you will not rebuild.
 |--------|------|---------|
 | GET  | `/api/compositions` | List compositions |
 | GET  | `/api/compositions/{id}` | Get one (includes `html` and `lint`) |
-| POST | `/api/compositions` | Create `{ name, description?, html?, fps? }` → the row with `lint` |
+| POST | `/api/compositions` | Create `{ name, description?, html?, fps? }`, or from a template `{ template, name? }` (see Templates), or a graphic with `width, height, duration, guide?, origin?` (see Graphics for another app) → the row with `lint` |
 | POST | `/api/demos/outline` | A page's screenshot and visible controls, after optional steps (plan a demo) |
 | POST | `/api/demos` | Make a product demo of a link, or refresh one (`composition_id`) |
 | POST | `/api/compositions/screen-demo` | Build a product demo from stills you already have |
@@ -593,6 +696,10 @@ captions only to a demo you will not rebuild.
 | DELETE | `/api/brand` | Clear the brand |
 | GET  | `/api/assets` | List the media library (a sound with its `loudness` and `peak_at`, a voice with its `word_count`) |
 | POST | `/api/assets` | Upload: multipart field `file` (30 MB), or the file as the body with `?name=` |
+| POST | `/api/assets/uploads` | Open a chunked R2 multipart upload `{ name, type?, size? }` → `{ key, upload_id, part_size }` |
+| PUT  | `/api/assets/uploads/{key}/parts/{partNumber}` | Upload one chunk `?upload_id=` (raw body with `Content-Length`) → `{ part_number, etag }` |
+| POST | `/api/assets/uploads/{key}/complete` | Complete a multipart upload `{ upload_id, name, type?, duration?, parts }` → the asset |
+| DELETE | `/api/assets/uploads/{key}` | Abort an unfinished multipart upload `?upload_id=` |
 | GET  | `/api/assets/{id}` | One asset, with its `words`; measures an older sound on its first read |
 | POST | `/api/assets/{id}/transcribe` | The words spoken in a sound or video, with their times `{ language? }` |
 | GET  | `/api/assets/{id}/captions` | Its words as caption lines: `?offset=` (the clip's `data-start`), `?max_words=` |
@@ -603,7 +710,7 @@ captions only to a demo you will not rebuild.
 | POST | `/api/presenters` | Photo + voice clip to a talking-head video `{ image_asset_id, audio_asset_id, consent: true }` → the job at once |
 | GET  | `/api/presenters/{id}` | One presenter: poll it until `status` is `completed` (`asset_id`) or `failed` |
 | GET  | `/api/presenters` | List presenters, newest first: `?limit=` (default 20), `?before=<id>` for older |
-| POST | `/api/renders` | Export an MP4 `{ composition_id }` (only when a file is asked for) → returns the job at once |
+| POST | `/api/renders` | Export `{ composition_id, format? }`: `mp4` (default), or `webm` / `mov` with transparency (only when a file is asked for) → returns the job at once |
 | GET  | `/api/renders/{id}` | One export: poll it until `status` is `completed` or `failed` |
 | GET  | `/api/renders` | List exports, newest first: `?composition_id=`, `?limit=` (default 50, max 100), `?before=<id>` for older |
 
@@ -671,6 +778,34 @@ again). While rendering, `phase: "queued"` means it waits for the org's other
 renders. Nothing is lost if you stop polling: the next look (yours, the
 editor's, the export list's) finishes it. In the app this is the **Export**
 button.
+
+`format` is `mp4` unless the user wants a graphic to lay over footage: then
+`webm` (VP9 with an alpha channel, what OpenVideo takes) or `mov` (ProRes
+4444, for desktop editors). In those two, everything the composition does not
+draw is transparent: the renderer clears the page's and the root's
+backgrounds, so a full-frame backdrop has to be its own element.
+
+## Graphics for another app
+
+A graphic is a composition laid over someone's footage, usually asked for by
+OpenVideo ("Add motion graphic"; this app declares `motion-graphics` in
+`app.provides`). OpenVideo creates it through the platform's app proxy:
+
+`POST /api/compositions { name, width, height, duration, fps?, guide?, origin? }`
+
+- `width`, `height` (16 to 4096) and `duration` (seconds) are the shot's. With
+  no `html`, the composition starts as a transparent canvas with one label.
+  `fps` is rounded to 24, 30 or 60, the rates the renderer takes.
+- `guide`: a frame of the shot as a `data:image/jpeg|png|webp;base64,` URI (at
+  most 6 MB). The editor shows it behind the canvas; it is never part of the
+  HTML, so no export contains it. The row answers with `guide_url`.
+- `origin`: `{ app, path, label? }`, the app's slug and the page to return to.
+  The editor then shows **Use in edit**, which renders a transparent WebM and
+  opens `path` on that app with `motion_composition` and `motion_render` added
+  to its query. The row answers with `origin`.
+
+When you change a graphic, keep its root transparent and draw only what goes
+over the shot: an outline, an arrow, a label. Place it against the guide.
 
 ## How rendering works (so you can reason about failures)
 

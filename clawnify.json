@@ -12,6 +12,7 @@
     "animation"
   ],
   "app": {
+    "provides": ["motion-graphics"],
     "framework": "react+hono",
     "database": true,
     "storage": true,

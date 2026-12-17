@@ -1,11 +1,14 @@
 // The two providers behind voices and presenters: ElevenLabs (speech, music,
 // sound effects) and
-// fal.ai (a photo animated to speak). Each is called with the user's own key,
+// fal.ai (a photo animated to speak, or a person's own footage lip-synced to a
+// new voice). Each is called with the user's own key,
 // so each bills the user directly. index.ts finds the key (a Clawnify
 // connection, or an env var when self-hosted) and hands it in.
 
 /** Photo + voice -> talking head, on fal.ai. */
 export const AURORA_ENDPOINT = "fal-ai/creatify/aurora";
+/** Own footage + new voice -> the same footage saying the new words, on fal.ai. */
+export const LIPSYNC_ENDPOINT = "fal-ai/heygen/v3/lipsync/precision";
 import { type CharacterAlignment, type Word, wordsFromAlignment, wordsFromTranscript } from "../shared/words.ts";
 
 const FAL_QUEUE = "https://queue.fal.run";
@@ -113,7 +116,9 @@ export async function speak(apiKey: string, req: SpeechRequest): Promise<{ audio
   if (!res.ok) throw await failure("elevenlabs", res);
   const body = (await res.json()) as { audio_base64?: string; alignment?: CharacterAlignment | null };
   if (!body.audio_base64) throw new ProviderError("elevenlabs", res.status, "no audio in the answer");
-  return { audio: fromBase64(body.audio_base64), words: wordsFromAlignment(body.alignment) };
+  // v3 and v4 take bracketed audio tags; older models read brackets as text.
+  const dropTags = /^eleven_v[34](_|$)/.test(req.modelId ?? "");
+  return { audio: fromBase64(body.audio_base64), words: wordsFromAlignment(body.alignment, { dropTags }) };
 }
 
 function fromBase64(b64: string): Uint8Array {
@@ -225,6 +230,25 @@ export async function submitAurora(apiKey: string, input: AuroraInput): Promise<
       resolution: input.resolution,
       ...(input.prompt ? { prompt: input.prompt } : {}),
     }),
+  });
+  if (!res.ok) throw await failure("fal", res);
+  const job = (await res.json()) as Partial<FalJob>;
+  if (!job.request_id || !isFalQueueUrl(job.status_url) || !isFalQueueUrl(job.response_url)) {
+    throw new ProviderError("fal", res.status, `unexpected queue answer: ${JSON.stringify(job).slice(0, 300)}`);
+  }
+  return job as FalJob;
+}
+
+/**
+ * Queue one lip sync: the base track's mouth is reshaped to the voice. Both
+ * inputs are short-lived links fal fetches; the video must carry its own audio
+ * track or the model refuses it.
+ */
+export async function submitLipsync(apiKey: string, input: { videoUrl: string; audioUrl: string }): Promise<FalJob> {
+  const res = await fetch(`${FAL_QUEUE}/${LIPSYNC_ENDPOINT}`, {
+    method: "POST",
+    headers: { Authorization: `Key ${apiKey}`, "Content-Type": "application/json", ...FAL_NO_RETENTION },
+    body: JSON.stringify({ video_url: input.videoUrl, audio_url: input.audioUrl }),
   });
   if (!res.ok) throw await failure("fal", res);
   const job = (await res.json()) as Partial<FalJob>;
