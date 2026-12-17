@@ -109,15 +109,26 @@ function brandFindings(html: string, brand: Brand | null | undefined): Hyperfram
  * its placeholder. The box is real HTML, so it would be drawn into the exported
  * video, and nothing else says so. A warning: a place can be left empty on
  * purpose, by deleting the box. One finding per place.
+ *
+ * Any element carrying the attribute counts, whatever is inside it. The tag
+ * match stops at the next "<" or ">", so a document with no closing ">" is
+ * scanned once, not once per "<div".
  */
 function emptyPlaceFindings(html: string): HyperframeLintFinding[] {
-  return Array.from(html.matchAll(/<div\b[^>]*\sdata-placeholder\b[^>]*>([^<]*)<\/div>/g), (m): HyperframeLintFinding => ({
-    severity: "warning",
-    code: "template_place_empty",
-    message: `The "${m[1].trim()}" place is still empty: its placeholder box would be in the exported video.`,
-    fixHint: "Put a clip inside the place's pane (the data-slot container) and delete the data-placeholder box. To leave the place empty, delete the box.",
-    line: html.slice(0, m.index).split("\n").length,
-  }));
+  return Array.from(html.matchAll(/<([a-z][a-z0-9]*)\b[^<>]*\sdata-placeholder(?=[\s=>/])[^<>]*>/gi), (m): HyperframeLintFinding => {
+    // The place's name is the text in the box, as far as its closing tag.
+    const from = m.index + m[0].length;
+    const inside = html.slice(from, from + 400);
+    const close = inside.search(new RegExp(`</${m[1]}\\s*>`, "i"));
+    const label = (close < 0 ? inside : inside.slice(0, close)).replace(/<[^<>]*>/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
+    return {
+      severity: "warning",
+      code: "template_place_empty",
+      message: `${label ? `The "${label}" place` : "A place"} is still empty: its placeholder box would be in the exported video.`,
+      fixHint: "Put a clip inside the place's pane (the data-slot container) and delete the data-placeholder box. To leave the place empty, delete the box.",
+      line: html.slice(0, m.index).split("\n").length,
+    };
+  });
 }
 
 /** null when there is nothing to lint, or the linter itself failed: a lint

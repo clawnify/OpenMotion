@@ -61,26 +61,49 @@ test("a brand sets the colours and the font, and the result stays inside it", ()
   }
 });
 
+const placesOf = (html: string) => (html.match(/data-placeholder/g) ?? []).length;
+
 test("a blank template says its places are empty; filled, it lints clean", async () => {
   for (const t of TEMPLATES) {
-    const blank = await lintComposition(templateHtml(t));
+    const html = templateHtml(t);
+    const blank = await lintComposition(html);
     assert.equal(blank?.errors, 0, t.id);
-    assert.deepEqual(blank?.findings.map((f) => f.code), ["template_place_empty", "template_place_empty"], t.id);
+    assert.deepEqual(blank?.findings.map((f) => f.code), Array(placesOf(html)).fill("template_place_empty"), t.id);
     assert.match(blank!.findings[0].message, /"Demo recording" place is still empty/);
     assert.match(blank!.findings[1].message, /"You" place is still empty/);
     assert.ok(blank!.findings.every((f) => f.severity === "warning" && f.line && f.fix), t.id);
 
     // The same video with the boxes taken out (a clip goes where they were).
-    const filled = templateHtml(t).replace(/<div data-placeholder[^>]*>[^<]*<\/div>/g, "");
+    const filled = html.replace(/<div data-placeholder[^>]*>[^<]*<\/div>/g, "");
     assert.deepEqual(await lintComposition(filled), { errors: 0, warnings: 0, findings: [] }, t.id);
   }
 });
 
 test("one empty place is reported on its own line", async () => {
-  const t = get("avatar-demo-split");
-  const html = templateHtml(t).replace(/<div data-placeholder[^>]*>Demo recording<\/div>/, "");
+  const html = templateHtml(get("avatar-demo-split")).replace(/<div data-placeholder[^>]*>Demo recording<\/div>/, "");
   const lint = await lintComposition(html);
   assert.equal(lint?.warnings, 1);
   assert.match(lint!.findings[0].message, /"You" place/);
   assert.equal(html.split("\n")[lint!.findings[0].line! - 1].includes("data-placeholder"), true);
+});
+
+test("a placeholder is found whatever is inside it, and a longer attribute name is not one", async () => {
+  const base = templateHtml(get("avatar-demo-split"));
+  const box = /<div data-placeholder[^>]*>Demo recording<\/div>/;
+  const style = base.match(box)![0].match(/style="[^"]*"/)![0];
+  const messages = async (html: string) => (await lintComposition(html))!.findings.filter((f) => f.code === "template_place_empty").map((f) => f.message);
+
+  // Markup inside the box, and a ">" in an attribute value.
+  assert.match((await messages(base.replace(box, `<div data-placeholder ${style}><span>Demo <b>recording</b></span></div>`)))[0], /"Demo recording" place/);
+  assert.equal((await messages(base.replace(box, `<div data-placeholder data-hint="a>b" ${style}>Demo recording</div>`))).length, 2);
+  // No text at all: still reported, without an empty name.
+  assert.equal((await messages(base.replace(box, `<div data-placeholder ${style}></div>`)))[0], "A place is still empty: its placeholder box would be in the exported video.");
+  // data-placeholder-hint is somebody else's attribute.
+  assert.equal((await messages(base.replace(box, `<div data-placeholder-hint="x" ${style}>Demo recording</div>`))).length, 1);
+});
+
+test("a document with no closing > is checked in linear time", async () => {
+  const started = Date.now();
+  await lintComposition("<div ".repeat(40_000));
+  assert.ok(Date.now() - started < 2_000, `took ${Date.now() - started} ms`);
 });
