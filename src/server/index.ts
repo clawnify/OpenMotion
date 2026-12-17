@@ -2146,8 +2146,9 @@ function previewDoc(html: string, guideUrl: string | null = null): string {
     // only a jump re-seeks; paused, it follows the source position. A clip about
     // to start is placed exactly first (a trim smaller than the drift would be
     // missed otherwise), once: if the browser then refuses to play it (an
-    // autoplay policy), it is not placed again every frame. Past the clip's
-    // end it holds the last frame, as the render does.
+    // autoplay policy), it is left where it is, not placed again every frame.
+    // A seek already in flight is waited out first, never played on top of.
+    // Past the clip's end it holds the last frame, as the render does.
     function syncMedia(el, live, at, natural) {
       try {
         if (!live) { el._om = false; if (!el.paused) el.pause(); return; }
@@ -2157,9 +2158,10 @@ function previewDoc(html: string, guideUrl: string | null = null): string {
           if (!el.seeking && Math.abs(el.currentTime - (natural - 0.001)) > 0.05) el.currentTime = natural - 0.001;
           return;
         }
+        var busy = el.seeking;
         var drift = playing && (el._om || !el.paused) ? (el.tagName === 'AUDIO' ? 0.25 : 0.75) : 0.001;
-        if (!el.seeking && Math.abs(el.currentTime - at) > drift) el.currentTime = at;
-        if (playing && el.paused) { el._om = true; var started = el.play(); if (started && started.catch) started.catch(function () {}); }
+        if (!busy && Math.abs(el.currentTime - at) > drift) el.currentTime = at;
+        if (playing && el.paused && !busy) { el._om = true; var started = el.play(); if (started && started.catch) started.catch(function () {}); }
         if (!playing) { el._om = false; if (!el.paused) el.pause(); }
       } catch (e) {}
     }
