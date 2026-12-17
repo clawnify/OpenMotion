@@ -78,8 +78,10 @@ test("the preview draws a marker only while its pane holds nothing else", () => 
   // Hidden once a clip is beside it, and !important so a box from before the
   // markers (it carries its own display:flex) is hidden too.
   assert.match(PLACEHOLDER_CSS, /\[data-slot\]>\[data-placeholder\]:not\(:only-child\)\{display:none!important\}/);
-  // Every rule is scoped to a marker directly in a pane: no bare [data-placeholder] selector.
-  assert.ok(!/(^|[,}\n])\[data-placeholder\]/.test(PLACEHOLDER_CSS));
+  // Every rule is scoped to a marker directly in a pane, whatever its position.
+  const selectors = PLACEHOLDER_CSS.split("}").map((rule) => rule.split("{")[0].trim()).filter(Boolean);
+  assert.equal(selectors.length, 3);
+  assert.ok(selectors.every((sel) => sel.startsWith("[data-slot]>[data-placeholder]")), selectors.join(" | "));
   // The root sets the colour the marker inherits.
   assert.match(templateHtml(get("avatar-demo-split")), /id="root"[^>]*color:#f4f5f3/);
 });

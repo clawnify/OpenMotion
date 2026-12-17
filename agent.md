@@ -244,7 +244,8 @@ anything.
 
 Each place is a **pane**: a `data-slot` container that sets the size and the
 crop (`demo`, `avatar`), with an empty marker in it
-(`<div data-placeholder="Demo recording"></div>`). The editor's preview draws
+(`<div data-placeholder="Demo recording"></div>`, a direct child of the pane).
+The editor's preview draws
 the marker as a dashed box with that name and hides it once the pane holds a
 clip; the document itself draws nothing, so an export never shows it. To fill
 a place:
@@ -263,7 +264,7 @@ a place:
 4. Set the root's `data-duration` to the video's length (a template starts at
    10 s). A clip's `data-duration` longer than its file holds the file's last
    frame, shorter trims it. A place left unfilled exports as an empty pane (the
-   circle's ring and shadow stay), so fill both places, or delete the pane you
+   circle's ring, shadow and fill stay), so fill both places, or delete the pane you
    do not use.
 5. Captions go over the seam of a split, or above the circle, from
    `GET /api/assets/{voice}/captions` (see Captions from the voice). Keep them
