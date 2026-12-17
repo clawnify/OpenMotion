@@ -61,9 +61,26 @@ test("a brand sets the colours and the font, and the result stays inside it", ()
   }
 });
 
-test("every template lints clean", async () => {
+test("a blank template says its places are empty; filled, it lints clean", async () => {
   for (const t of TEMPLATES) {
-    const lint = await lintComposition(templateHtml(t));
-    assert.deepEqual(lint, { errors: 0, warnings: 0, findings: [] }, t.id);
+    const blank = await lintComposition(templateHtml(t));
+    assert.equal(blank?.errors, 0, t.id);
+    assert.deepEqual(blank?.findings.map((f) => f.code), ["template_place_empty", "template_place_empty"], t.id);
+    assert.match(blank!.findings[0].message, /"Demo recording" place is still empty/);
+    assert.match(blank!.findings[1].message, /"You" place is still empty/);
+    assert.ok(blank!.findings.every((f) => f.severity === "warning" && f.line && f.fix), t.id);
+
+    // The same video with the boxes taken out (a clip goes where they were).
+    const filled = templateHtml(t).replace(/<div data-placeholder[^>]*>[^<]*<\/div>/g, "");
+    assert.deepEqual(await lintComposition(filled), { errors: 0, warnings: 0, findings: [] }, t.id);
   }
+});
+
+test("one empty place is reported on its own line", async () => {
+  const t = get("avatar-demo-split");
+  const html = templateHtml(t).replace(/<div data-placeholder[^>]*>Demo recording<\/div>/, "");
+  const lint = await lintComposition(html);
+  assert.equal(lint?.warnings, 1);
+  assert.match(lint!.findings[0].message, /"You" place/);
+  assert.equal(html.split("\n")[lint!.findings[0].line! - 1].includes("data-placeholder"), true);
 });

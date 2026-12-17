@@ -104,6 +104,22 @@ function brandFindings(html: string, brand: Brand | null | undefined): Hyperfram
   }));
 }
 
+/**
+ * The app's rule for a template (shared/templates.ts): a place still holding
+ * its placeholder. The box is real HTML, so it would be drawn into the exported
+ * video, and nothing else says so. A warning: a place can be left empty on
+ * purpose, by deleting the box. One finding per place.
+ */
+function emptyPlaceFindings(html: string): HyperframeLintFinding[] {
+  return Array.from(html.matchAll(/<div\b[^>]*\sdata-placeholder\b[^>]*>([^<]*)<\/div>/g), (m): HyperframeLintFinding => ({
+    severity: "warning",
+    code: "template_place_empty",
+    message: `The "${m[1].trim()}" place is still empty: its placeholder box would be in the exported video.`,
+    fixHint: "Put a clip inside the place's pane (the data-slot container) and delete the data-placeholder box. To leave the place empty, delete the box.",
+    line: html.slice(0, m.index).split("\n").length,
+  }));
+}
+
 /** null when there is nothing to lint, or the linter itself failed: a lint
  *  must never be the reason a save or a read does not go through. With a
  *  brand, colours outside it are reported too. */
@@ -117,6 +133,7 @@ export async function lintComposition(html: string, brand?: Brand | null): Promi
     const real = byImportance([
       ...result.findings.filter((f) => f.severity !== "info" && !NOT_HERE.has(f.code) && !intendedSilentBase(html, f)),
       ...brandFindings(html, brand),
+      ...emptyPlaceFindings(html),
     ]);
     return {
       errors: real.filter((f) => f.severity === "error").length,
