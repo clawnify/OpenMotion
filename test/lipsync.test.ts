@@ -117,6 +117,54 @@ test("a take too short to use is skipped, not stretched", () => {
   assert.deepEqual(plan.pieces, [{ index: 1, seconds: 5.3 }]);
 });
 
+test("per-take trimStart and maxDuration align gesture changes to exact timestamps", () => {
+  const plan = planBase(
+    [
+      { id: "t1", name: "Intro", duration: 8.0, maxDuration: 4.2 },
+      { id: "t2", name: "Count 1", duration: 4.5, maxDuration: 3.1 },
+      { id: "t3", name: "Master", duration: 120, trimStart: 107.0, maxDuration: 4.5 },
+    ],
+    10.0,
+  );
+  assert.ok(!("error" in plan));
+  assert.deepEqual(plan.pieces, [
+    { index: 0, seconds: 4.2 },
+    { index: 1, seconds: 3.1 },
+    { index: 2, trimStart: 107, seconds: 3 },
+  ]);
+  assert.equal(plan.seconds, 10.3);
+
+  const edl = baseEdl(
+    [
+      { id: "t1", name: "Intro", src: "file:stage/tok/1.mp4", duration: 8.0 },
+      { id: "t2", name: "Count 1", src: "file:stage/tok/2.mp4", duration: 4.5 },
+      { id: "t3", name: "Master", src: "file:stage/tok/m.mov", duration: 120 },
+    ],
+    plan.pieces,
+    0.5,
+  );
+  assert.equal(edl.main.elements[0].trimStart, 0);
+  assert.equal(edl.main.elements[0].duration, 4.2);
+  assert.equal(edl.main.elements[2].trimStart, 107);
+  assert.equal(edl.main.elements[2].duration, 3);
+});
+
+test("an out-of-bounds trimStart or maxDuration is refused before anything is spent", () => {
+  const pastEnd = planBase([{ id: "t1", name: "Clip", duration: 4.5, trimStart: 5.0 }], 3);
+  assert.ok("error" in pastEnd);
+  assert.match(pastEnd.error, /past its end/);
+  assert.match(pastEnd.error, /Nothing was spent/);
+
+  const tooLong = planBase([{ id: "t1", name: "Clip", duration: 4.5, trimStart: 2.0, maxDuration: 3.0 }], 3);
+  assert.ok("error" in tooLong);
+  assert.match(tooLong.error, /runs past its end/);
+  assert.match(tooLong.error, /Nothing was spent/);
+
+  const tinyLeft = planBase([{ id: "t1", name: "Clip", duration: 4.5, trimStart: 4.1 }], 3);
+  assert.ok("error" in tinyLeft);
+  assert.match(tinyLeft.error, /less than 0\.5 s/);
+});
+
 test("the base EDL is vertical, cover-fitted at the anchor, and keeps each take's sound", () => {
   const edl = baseEdl(
     [
