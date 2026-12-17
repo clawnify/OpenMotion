@@ -104,6 +104,50 @@ function brandFindings(html: string, brand: Brand | null | undefined): Hyperfram
   }));
 }
 
+const PLACEHOLDER = /<([a-z][a-z0-9]*)\b[^<>]*\sdata-placeholder(?=[\s=>/])[^<>]*>/gi;
+const VOID_TAG = /^(?:area|base|br|col|embed|hr|img|input|link|meta|source|track|wbr)$/i;
+
+/**
+ * The app's rule for a template (shared/templates.ts): a place still holding
+ * its placeholder. The box is real HTML, so it would be drawn into the exported
+ * video, and nothing else says so. A warning: a place can be left empty on
+ * purpose, by deleting the box. One finding per place.
+ *
+ * Any element carrying the attribute counts, whatever is inside it. The tag
+ * match stops at the next "<" or ">", so a document with no closing ">" is
+ * scanned once, not once per "<div", and lines are counted as the matches go,
+ * not from the top for each. Limits, taken so the scan stays a single pass: a
+ * ">" inside a quoted attribute value before data-placeholder hides the box
+ * (a missed warning), and a box inside a comment or a script string is still
+ * reported (a spurious one).
+ */
+function emptyPlaceFindings(html: string): HyperframeLintFinding[] {
+  const found: HyperframeLintFinding[] = [];
+  let line = 1;
+  let counted = 0;
+  for (const m of html.matchAll(PLACEHOLDER)) {
+    line += html.slice(counted, m.index).split("\n").length - 1;
+    counted = m.index;
+    // The place's name is the text in the box, as far as its closing tag. A
+    // tag with no inside (void, self-closed), or whose closing tag is not close
+    // by, has none: the text after it is somebody else's.
+    let label = "";
+    if (!VOID_TAG.test(m[1]) && !m[0].endsWith("/>")) {
+      const inside = html.slice(m.index + m[0].length, m.index + m[0].length + 400);
+      const close = inside.search(new RegExp(`</${m[1]}\\s*>`, "i"));
+      label = (close < 0 ? "" : inside.slice(0, close)).replace(/<[^<>]*>/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
+    }
+    found.push({
+      severity: "warning",
+      code: "template_place_empty",
+      message: `${label ? `The "${label}" place` : "A place"} is still empty: its placeholder box would be in the exported video.`,
+      fixHint: "Put a clip inside the place's pane (the data-slot container) and delete the data-placeholder box. To leave the place empty, delete the box.",
+      line,
+    });
+  }
+  return found;
+}
+
 /** null when there is nothing to lint, or the linter itself failed: a lint
  *  must never be the reason a save or a read does not go through. With a
  *  brand, colours outside it are reported too. */
@@ -117,6 +161,7 @@ export async function lintComposition(html: string, brand?: Brand | null): Promi
     const real = byImportance([
       ...result.findings.filter((f) => f.severity !== "info" && !NOT_HERE.has(f.code) && !intendedSilentBase(html, f)),
       ...brandFindings(html, brand),
+      ...emptyPlaceFindings(html),
     ]);
     return {
       errors: real.filter((f) => f.severity === "error").length,

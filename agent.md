@@ -257,7 +257,8 @@ dashed box saying what goes there). To fill a place:
 4. Set the root's `data-duration` to the video's length (a template starts at
    10 s). A clip's `data-duration` longer than its file holds the file's last
    frame, shorter trims it. A place left unfilled shows its placeholder in an
-   export, so fill it or delete it.
+   export, so fill it or delete it: lint reports each one as
+   `template_place_empty`, and a new template starts with two of them.
 5. Captions go over the seam of a split, or above the circle, from
    `GET /api/assets/{voice}/captions` (see Captions from the voice). Keep them
    out of the person's face.
@@ -725,8 +726,10 @@ is the line in the HTML you sent. `findings` lists at most 10, errors first;
 the counts cover all of them. `lint` is `null` when the HTML is empty.
 
 Fix every error before you report back. Warnings are worth fixing when the fix
-is small. One warning is the app's own, not HyperFrames': `off_brand_color`, a
-colour whose hue is in none of the brand's colours (only when a brand is set). The editor shows the same list to the user as an "issues" badge, with
+is small. Two warnings are the app's own, not HyperFrames': `off_brand_color`, a
+colour whose hue is in none of the brand's colours (only when a brand is set),
+and `template_place_empty`, a template's place that still holds its
+placeholder box (see Templates). The editor shows the same list to the user as an "issues" badge, with
 an "Ask AI to fix" button that sends you the findings.
 
 Two HyperFrames rules are never reported, because their fix (move a scene into
