@@ -57,13 +57,15 @@ export const TEMPLATE_SECONDS = 10;
  * What the editor's preview draws for an empty place: a dashed box saying what
  * goes there, in the video's own text colour (the root sets it), hidden as soon
  * as the pane holds another element. Editor chrome, not part of any video: it
- * is in composition pixels because the preview scales the whole stage. A
- * document from before the marker was an empty element carries its own box and
- * styles (they win over this); the last rule still hides it once filled.
+ * is in composition pixels because the preview scales the whole stage. Only a
+ * marker directly inside a pane (`data-slot`) is drawn, so a video that uses
+ * the attribute for something else looks the same in the preview as in an
+ * export. A document from before the marker was an empty element carries its
+ * own box and styles (they win over this); the last rule still hides it once filled.
  */
-export const PLACEHOLDER_CSS = `[data-placeholder]{position:absolute;inset:24px;box-sizing:border-box;display:flex;align-items:center;justify-content:center;text-align:center;border:2px dashed color-mix(in srgb,currentColor 30%,transparent);border-radius:inherit;background:color-mix(in srgb,currentColor 5%,transparent);color:inherit;font:500 40px/1.2 Inter,system-ui,sans-serif}
-[data-placeholder]::before{content:attr(data-placeholder);opacity:.6}
-[data-placeholder]:not(:only-child){display:none!important}`;
+export const PLACEHOLDER_CSS = `[data-slot]>[data-placeholder]{position:absolute;inset:24px;box-sizing:border-box;display:flex;align-items:center;justify-content:center;text-align:center;border:2px dashed color-mix(in srgb,currentColor 30%,transparent);border-radius:inherit;background:color-mix(in srgb,currentColor 5%,transparent);color:inherit;font:500 40px/1.2 Inter,system-ui,sans-serif}
+[data-slot]>[data-placeholder]::before{content:attr(data-placeholder);opacity:.6}
+[data-slot]>[data-placeholder]:not(:only-child){display:none!important}`;
 
 const PALETTE = { bg: "#0f1115", text: "#f4f5f3" };
 

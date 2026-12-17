@@ -262,8 +262,9 @@ a place:
    stays muted.
 4. Set the root's `data-duration` to the video's length (a template starts at
    10 s). A clip's `data-duration` longer than its file holds the file's last
-   frame, shorter trims it. A place left unfilled exports as the pane's plain
-   background, so fill both places, or delete the pane you do not use.
+   frame, shorter trims it. A place left unfilled exports as an empty pane (the
+   circle's ring and shadow stay), so fill both places, or delete the pane you
+   do not use.
 5. Captions go over the seam of a split, or above the circle, from
    `GET /api/assets/{voice}/captions` (see Captions from the voice). Keep them
    out of the person's face.

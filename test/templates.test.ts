@@ -73,11 +73,13 @@ test("an empty place is a bare marker: nothing in the document draws it, so an e
 
 test("the preview draws a marker only while its pane holds nothing else", () => {
   // Drawn from the marker's own attribute, in the video's text colour.
-  assert.match(PLACEHOLDER_CSS, /\[data-placeholder\]::before\{content:attr\(data-placeholder\)/);
+  assert.match(PLACEHOLDER_CSS, /\[data-slot\]>\[data-placeholder\]::before\{content:attr\(data-placeholder\)/);
   assert.match(PLACEHOLDER_CSS, /border:2px dashed color-mix\(in srgb,currentColor/);
   // Hidden once a clip is beside it, and !important so a box from before the
   // markers (it carries its own display:flex) is hidden too.
-  assert.match(PLACEHOLDER_CSS, /\[data-placeholder\]:not\(:only-child\)\{display:none!important\}/);
+  assert.match(PLACEHOLDER_CSS, /\[data-slot\]>\[data-placeholder\]:not\(:only-child\)\{display:none!important\}/);
+  // Every rule is scoped to a marker directly in a pane: no bare [data-placeholder] selector.
+  assert.ok(!/(^|[,}\n])\[data-placeholder\]/.test(PLACEHOLDER_CSS));
   // The root sets the colour the marker inherits.
   assert.match(templateHtml(get("avatar-demo-split")), /id="root"[^>]*color:#f4f5f3/);
 });
