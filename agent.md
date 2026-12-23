@@ -326,16 +326,32 @@ and a **presenter**, a photo of a person animated to speak a voice clip
   `/api/speech` in their cloned voice. Generate the voice first when aligning
   gestures to specific lines so you can size each take's `duration` from its
   `words` timestamps. The app cuts the takes into one vertical track as long as
-  the voice, then fal.ai reshapes only the mouth, so the result is their real
-  face and movement saying the new words. **Prefer it to a presenter whenever
+  the voice, then HeyGen's lip-sync model reshapes only the mouth, so the result
+  is their real face and movement saying the new words. **Prefer it to a presenter whenever
   the user has takes**: it looks like them; a presenter invents the motion. Takes
   shorter in total than the voice are refused before anything is spent (record a
   longer take or split the script); it never loops or cuts the voice. It answers
   202, `status: "editing"`; check `GET /api/lipsync/{id}` after about a minute,
   then every 30 seconds, through `syncing` to `completed` (`asset_id` is the
   clip) or `failed` (`error`). A `warning` on a completed clip means its length
-  is off the voice's: watch it before using it. Needs Clawnify Services (it runs
-  on deployed apps).
+  is off the voice's, or that the provider's copy could not be deleted (it says
+  which; pass it on). Needs Clawnify Services (it runs on deployed apps).
+
+**Lip sync runs on the user's own account, never ours.** It is an integration
+they connect, so the provider's terms bind them. Two providers, same model:
+`heygen` (HeyGen directly, on their HeyGen key) and `fal` (fal.ai, HeyGen's
+model, on their fal key). `GET /api/lipsync/providers?seconds=<voice length>`
+lists both with `connected`, `runs_on` and, for each connected one,
+`estimated_cost_usd`:
+
+- Before starting, tell the user the chosen provider's `runs_on` line as
+  written, for example "Runs on your HeyGen account. HeyGen's terms apply to
+  the video and voice you send."
+- Both connected: ask which one, with each `runs_on` line and price, and send
+  `provider` in `POST /api/lipsync`. Without `provider` the app uses HeyGen
+  when it is connected, else fal.ai.
+- Neither connected (`default: null`): tell them to connect HeyGen or fal.ai
+  under Integrations (the `connect` line says it), then wait.
 
 **Consent.** Send `consent: true` only when the person in the photo or the
 takes is the user, or the user says that person agreed to be animated or
@@ -348,17 +364,22 @@ user what it will cost (the voice clip's `duration` from `GET /api/assets`,
 times that rate) and wait for a yes. Voice clips over `max_seconds` (60 unless
 raised, at most 300) are refused before anything is spent, with what they would
 cost: raise `max_seconds` only when the user has agreed to that length and
-price. Lip sync is about $0.10 a second (`estimated_cost_usd` on the job, plus
-the cut on Clawnify Services); ask the same way before `POST /api/lipsync`.
+price. Lip sync on fal.ai is about $0.10 a second; on HeyGen the price is
+HeyGen's own estimate for their account (HeyGen publishes no API price). Quote
+`estimated_cost_usd` from `GET /api/lipsync/providers?seconds=` (plus the cut
+on Clawnify Services) and wait for a yes before `POST /api/lipsync`. When it is
+`null`, HeyGen could not price it ahead of time (`price_note` says why): say
+so, and that they can check it in their HeyGen account, before asking.
 
 **Say it is generated.** A presenter or a lip-synced clip is an AI-generated
 likeness (library names end in "(AI presenter)" or "(AI generated)"). Wherever
 the video is published, say so, for example a caption "AI-generated" in the
 video or in the post, and switch on the platform's own AI label.
 
-**Not connected:** a 409 names the missing service. On Clawnify the user
-connects fal.ai or ElevenLabs under Integrations; self-hosted, the app reads
-`FAL_KEY` and `ELEVENLABS_API_KEY`.
+**Not connected:** a 409 names the missing service (`services` when lip sync
+has neither). On Clawnify the user connects fal.ai, ElevenLabs or HeyGen under
+Integrations; self-hosted, the app reads `FAL_KEY`, `ELEVENLABS_API_KEY` and
+`HEYGEN_API_KEY`.
 
 ## Captions from the voice
 

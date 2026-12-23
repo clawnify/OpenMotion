@@ -24,9 +24,10 @@ Agents are already good at writing motion graphics as code. Where it gets hard i
 - **Export when you need a file**: the preview is the video, so nothing renders until you export. Export makes a real MP4 in the background, downloads it when it is ready and keeps it in your media library. A long video or a closed tab loses nothing: reopen the video and the export picks up where it was.
 - **Graphics over your footage**: export a transparent WebM or MOV, so a label, an arrow or an outline lays over a shot in a video editor. From OpenVideo, **Add motion graphic** opens a graphic here at the shot's size with a frame of the shot behind the canvas as a guide, and **Use in edit** puts the finished graphic back on that layer.
 - **Voiceovers and presenters**: turn a script into speech in one of your ElevenLabs voices, and a photo plus a voice clip into a video of that person speaking (fal.ai). Both land in your media library, run on your own accounts, and need the person's consent to animate them.
+- **Lip sync on your own takes**: your recorded takes are cut to a new voice clip's length and HeyGen's lip-sync model reshapes only the mouth, so the clip is your real face and movement saying the new words. It is an integration on your own account, not a built-in model: connect HeyGen (runs at HeyGen, under HeyGen's terms) or fal.ai (HeyGen's model through fal, under fal's and HeyGen's terms). With both connected you pick per clip; HeyGen is used when you don't. The finished clip is copied into your media library and the provider's copy deleted.
 - **Music and sound effects**: a music bed made to the video's length and sound effects for its transitions and clicks, from a prompt, on your own ElevenLabs account. Every sound is measured (loudness in LUFS, and where it hits hardest), so an agent sets levels and timing from numbers.
 - **Captions timed to the words**: every voiceover knows when each word is spoken, and a recording or video you upload can be transcribed, so captions land on the voice instead of being guessed.
-- **Agent-ready**: a REST API (`/api/compositions`, `/api/brand`, `/api/assets`, `/api/renders`, `/api/speech`, `/api/music`, `/api/sound-effects`, `/api/presenters`) and an `agent.md`, so an agent can author and render videos on its own.
+- **Agent-ready**: a REST API (`/api/compositions`, `/api/brand`, `/api/assets`, `/api/renders`, `/api/speech`, `/api/music`, `/api/sound-effects`, `/api/presenters`, `/api/lipsync`) and an `agent.md`, so an agent can author and render videos on its own.
 
 ## How a composition works
 
@@ -68,7 +69,7 @@ npx clawnify deploy
 
 Rendering runs on Clawnify's managed render service, so a deployed app needs no local video toolchain.
 
-Voiceovers, music, sound effects and presenters use your own ElevenLabs and fal.ai accounts. On Clawnify, connect them under Integrations. Anywhere else, set `ELEVENLABS_API_KEY` and `FAL_KEY`.
+Voiceovers, music, sound effects, presenters and lip sync use your own ElevenLabs, fal.ai and HeyGen accounts. On Clawnify, connect them under Integrations. Anywhere else, set `ELEVENLABS_API_KEY`, `FAL_KEY` and `HEYGEN_API_KEY`. Lip sync needs one of HeyGen or fal.ai, not both.
 
 ## Project layout
 

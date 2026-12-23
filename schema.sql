@@ -117,7 +117,9 @@ CREATE TABLE IF NOT EXISTS presenter_jobs (
 );
 
 -- Lip sync: the person's own takes cut to the voice's length (Clawnify
--- Services /video/edit), then the mouth reshaped to the voice at fal.ai.
+-- Services /video/edit), then the mouth reshaped to the voice with HeyGen's
+-- model, on the user's own account: provider 'heygen' (HeyGen directly) or
+-- 'fal' (through fal.ai; every job from before HeyGen direct).
 -- status: editing -> syncing -> completed | failed. See src/server/lipsync.ts.
 CREATE TABLE IF NOT EXISTS lipsync_jobs (
   id TEXT PRIMARY KEY,
@@ -141,7 +143,11 @@ CREATE TABLE IF NOT EXISTS lipsync_jobs (
   consent_caller TEXT NOT NULL,
   consent_at TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  provider TEXT NOT NULL DEFAULT 'fal',
+  heygen_lipsync_id TEXT,
+  -- 0 when the provider could not price the job ahead of time.
+  estimated_cost_known INTEGER NOT NULL DEFAULT 1
 );
 
 -- The brand: one row (id 1) or none. Colours are #rrggbb, fonts are Google

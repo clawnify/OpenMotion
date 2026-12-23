@@ -1,7 +1,8 @@
-// The two providers behind voices and presenters: ElevenLabs (speech, music,
-// sound effects) and
+// The providers behind voices, presenters and lip sync: ElevenLabs (speech,
+// music, sound effects),
 // fal.ai (a photo animated to speak, or a person's own footage lip-synced to a
-// new voice). Each is called with the user's own key,
+// new voice with HeyGen's model) and HeyGen itself (the same lip sync, on the
+// user's own HeyGen account). Each is called with the user's own key,
 // so each bills the user directly. index.ts finds the key (a Clawnify
 // connection, or an env var when self-hosted) and hands it in.
 
@@ -13,6 +14,7 @@ import { type CharacterAlignment, type Word, wordsFromAlignment, wordsFromTransc
 
 const FAL_QUEUE = "https://queue.fal.run";
 const ELEVENLABS = "https://api.elevenlabs.io";
+const HEYGEN = "https://api.heygen.com";
 
 /**
  * Keep as little as possible at fal.ai: no stored request payloads
@@ -29,19 +31,22 @@ const FAL_NO_RETENTION = {
   "X-Fal-Object-Lifecycle-Preference": JSON.stringify({ expiration_duration_seconds: FAL_OUTPUT_SECONDS }),
 };
 
+type Provider = "elevenlabs" | "fal" | "heygen";
+const PROVIDER_NAME: Record<Provider, string> = { elevenlabs: "ElevenLabs", fal: "fal.ai", heygen: "HeyGen" };
+
 export class ProviderError extends Error {
-  provider: "elevenlabs" | "fal";
+  provider: Provider;
   status: number;
   detail: string;
-  constructor(provider: "elevenlabs" | "fal", status: number, detail: string) {
-    super(`${provider === "fal" ? "fal.ai" : "ElevenLabs"} answered ${status}: ${detail}`);
+  constructor(provider: Provider, status: number, detail: string) {
+    super(`${PROVIDER_NAME[provider]} answered ${status}: ${detail}`);
     this.provider = provider;
     this.status = status;
     this.detail = detail;
   }
 }
 
-async function failure(provider: "elevenlabs" | "fal", res: Response): Promise<ProviderError> {
+async function failure(provider: Provider, res: Response): Promise<ProviderError> {
   return new ProviderError(provider, res.status, (await res.text().catch(() => "")).slice(0, 1000));
 }
 
@@ -306,4 +311,121 @@ export async function deleteFalOutput(apiKey: string, requestId: string): Promis
     method: "DELETE",
     headers: { Authorization: `Key ${apiKey}` },
   }).catch(() => undefined);
+}
+
+// ── HeyGen ───────────────────────────────────────────────────────────────────
+// The same lip sync as fal's endpoint above, called on HeyGen's own API with
+// the user's HeyGen key, so the job runs on (and is billed to) their HeyGen
+// account, under HeyGen's terms. Reference: developers.heygen.com, read
+// 2026-12-23 (create-lipsync, get-lipsync, delete-lipsync, pricing-estimate).
+// Every answer is wrapped in `data`; an error is `{ error: { code, message } }`.
+
+/** The body of one lip sync, as POST /v3/lipsyncs takes it (also what the estimate prices). */
+export function heygenLipsyncBody(input: { videoUrl: string; audioUrl: string; title: string }) {
+  return {
+    video: { type: "url", url: input.videoUrl },
+    audio: { type: "url", url: input.audioUrl },
+    mode: "precision",
+    // Keeps the base track's resolution and bitrate instead of HeyGen's default encode.
+    keep_the_same_format: true,
+    title: input.title,
+  };
+}
+
+async function heygenFailure(res: Response): Promise<ProviderError> {
+  const text = (await res.text().catch(() => "")).slice(0, 1000);
+  let detail = text;
+  try {
+    const e = (JSON.parse(text) as { error?: { code?: unknown; message?: unknown } }).error;
+    if (e && typeof e.code === "string") detail = typeof e.message === "string" ? `${e.code}: ${e.message}` : e.code;
+  } catch {
+    // not JSON: keep the text
+  }
+  return new ProviderError("heygen", res.status, detail);
+}
+
+/**
+ * Start one lip sync at HeyGen; returns its id. Both inputs are short-lived
+ * links HeyGen fetches. `idempotencyKey` (our job id) makes a retry within 24
+ * hours replay the first answer instead of starting a second, paid job, so a
+ * submit whose answer was lost is safe to send again.
+ */
+export async function submitHeygenLipsync(
+  apiKey: string,
+  input: { videoUrl: string; audioUrl: string; title: string; idempotencyKey: string },
+): Promise<string> {
+  const res = await fetch(`${HEYGEN}/v3/lipsyncs`, {
+    method: "POST",
+    headers: { "X-Api-Key": apiKey, "Content-Type": "application/json", "Idempotency-Key": input.idempotencyKey },
+    body: JSON.stringify(heygenLipsyncBody(input)),
+  });
+  if (!res.ok) throw await heygenFailure(res);
+  const body = (await res.json().catch(() => null)) as { data?: { lipsync_id?: unknown } } | null;
+  const id = body?.data?.lipsync_id;
+  if (typeof id !== "string" || !id) {
+    throw new ProviderError("heygen", res.status, `unexpected answer: ${JSON.stringify(body).slice(0, 300)}`);
+  }
+  return id;
+}
+
+export interface HeygenLipsync {
+  /** pending | running | completed | failed */
+  status: string;
+  /** Presigned link to the output, when completed. */
+  video_url: string | null;
+  failure_message: string | null;
+  failure_code: string | null;
+}
+
+/** One lip sync's state. Throws ProviderError on any answer but 200. */
+export async function heygenLipsync(apiKey: string, id: string): Promise<HeygenLipsync> {
+  const res = await fetch(`${HEYGEN}/v3/lipsyncs/${encodeURIComponent(id)}`, { headers: { "X-Api-Key": apiKey } });
+  if (!res.ok) throw await heygenFailure(res);
+  const d = ((await res.json().catch(() => null)) as { data?: Record<string, unknown> } | null)?.data ?? {};
+  const str = (v: unknown) => (typeof v === "string" && v ? v : null);
+  return {
+    status: String(d.status ?? ""),
+    video_url: str(d.video_url),
+    failure_message: str(d.failure_message),
+    failure_code: str(d.failure_code),
+  };
+}
+
+/** Delete a lip sync and its files at HeyGen. One already gone (404) counts as deleted. */
+export async function deleteHeygenLipsync(apiKey: string, id: string): Promise<void> {
+  const res = await fetch(`${HEYGEN}/v3/lipsyncs/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: { "X-Api-Key": apiKey },
+  });
+  if (!res.ok && res.status !== 404) throw await heygenFailure(res);
+}
+
+/**
+ * What HeyGen would charge this account for a lip sync of a video this long,
+ * in dollars, from POST /v3/pricing/estimate (nothing is charged). HeyGen
+ * publishes no per-second API price outside its signed-in dashboard, so the
+ * estimate is the only source. A self-serve wallet answers in API credits
+ * (one credit is $1), an Enterprise contract in USD; an account HeyGen cannot
+ * price ahead of time answers 422 not_estimable, returned as unknown.
+ */
+export async function estimateHeygenLipsync(apiKey: string, videoSeconds: number): Promise<{ usd: number } | { unknown: string }> {
+  // The estimate never downloads the inputs and prices only the length and
+  // mode, so the links here are placeholders of the right shape.
+  const body = heygenLipsyncBody({ videoUrl: "https://example.com/video.mp4", audioUrl: "https://example.com/voice.mp3", title: "estimate" });
+  const res = await fetch(`${HEYGEN}/v3/pricing/estimate`, {
+    method: "POST",
+    headers: { "X-Api-Key": apiKey, "Content-Type": "application/json" },
+    body: JSON.stringify({ type: "POST /v3/lipsyncs", body, duration_seconds: Math.max(videoSeconds, 0.1) }),
+  });
+  if (res.status === 422) {
+    const err = await heygenFailure(res);
+    if (err.detail.startsWith("not_estimable")) return { unknown: "HeyGen does not price this account ahead of time" };
+    throw err;
+  }
+  if (!res.ok) throw await heygenFailure(res);
+  const d = ((await res.json().catch(() => null)) as { data?: { cost_unit?: unknown; estimated_cost?: unknown } } | null)?.data;
+  if ((d?.cost_unit === "api_credit" || d?.cost_unit === "usd") && typeof d.estimated_cost === "number") {
+    return { usd: Math.ceil(d.estimated_cost * 100 - 1e-9) / 100 }; // rounded up to the cent: never understate
+  }
+  return { unknown: `HeyGen priced it in ${String(d?.cost_unit ?? "an unknown unit")}` };
 }

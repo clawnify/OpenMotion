@@ -42,6 +42,7 @@ import {
   ProviderError,
   composeMusic,
   deleteFalOutput,
+  estimateHeygenLipsync,
   falResult,
   falStatus,
   isTransient,
@@ -49,23 +50,30 @@ import {
   soundEffect,
   speak,
   submitAurora,
-  submitLipsync,
   transcribe,
 } from "./providers";
 import {
   DEFAULT_MAX_SECONDS as LIPSYNC_DEFAULT_MAX_SECONDS,
   HARD_MAX_SECONDS as LIPSYNC_HARD_MAX_SECONDS,
   OutputGone as LipsyncOutputGone,
+  PROVIDER_LABEL as LIPSYNC_PROVIDER_LABEL,
+  PROVIDER_ORDER as LIPSYNC_PROVIDER_ORDER,
+  RUNS_ON as LIPSYNC_RUNS_ON,
+  TAIL_SECONDS as LIPSYNC_TAIL_SECONDS,
   baseEdl,
+  chooseProvider as chooseLipsyncProvider,
   costUsd as lipsyncCostUsd,
   lipsyncAssetName,
   mp4Seconds,
   planBase,
+  providerOf as lipsyncProviderOf,
   settle as settleLipsync,
   type LipsyncJob,
+  type LipsyncProvider,
   type SettleIO as LipsyncIO,
   type Take,
 } from "./lipsync";
+import { providerSteps, type ProviderSteps } from "./lipsync-providers";
 import {
   TAKES_PROMPT,
   TAKES_SCHEMA,
@@ -97,14 +105,15 @@ type Bindings = {
   CLAWNIFY_TOKEN?: string;
   // Override for local dev (defaults to https://services.clawnify.com).
   SERVICES_URL?: string;
-  // On Clawnify: the credentials broker and the org, for the org's fal.ai and
-  // ElevenLabs connections (clawnify.json app.credentials).
+  // On Clawnify: the credentials broker and the org, for the org's fal.ai,
+  // ElevenLabs and HeyGen connections (clawnify.json app.credentials).
   CREDENTIALS?: CredentialBinding;
   CLAWNIFY_ORG_ID?: string;
   // Self-hosted: the providers' own keys, used only when no Clawnify
   // connection can be reached (see providerKey).
   FAL_KEY?: string;
   ELEVENLABS_API_KEY?: string;
+  HEYGEN_API_KEY?: string;
 };
 
 const app = new Hono<{ Bindings: Bindings }>();
@@ -1148,21 +1157,22 @@ app.post("/api/renders", async (c) => {
 // and a photo animated to speak a voice clip (fal.ai). All run on the user's
 // own accounts. See presenters.ts.
 
-const PROVIDER_NAMES = { falai: "fal.ai", elevenlabs: "ElevenLabs" } as const;
-const SELF_HOSTED_KEY = { falai: "FAL_KEY", elevenlabs: "ELEVENLABS_API_KEY" } as const;
+const PROVIDER_NAMES = { falai: "fal.ai", elevenlabs: "ElevenLabs", heygen: "HeyGen" } as const;
+const SELF_HOSTED_KEY = { falai: "FAL_KEY", elevenlabs: "ELEVENLABS_API_KEY", heygen: "HEYGEN_API_KEY" } as const;
+type Service = keyof typeof PROVIDER_NAMES;
 
 /**
  * The user's key for a provider. On Clawnify, the org's connection; nothing
  * else, so disconnecting it there turns the feature off. Self-hosted (no
  * Clawnify broker or token), the provider's own env var.
  */
-async function providerKey(env: Bindings, service: "falai" | "elevenlabs"): Promise<string | null> {
+async function providerKey(env: Bindings, service: Service): Promise<string | null> {
   const viaClawnify = await connect(service, env as unknown as ConnectionsEnv).token();
   if (viaClawnify || env.CREDENTIALS || env.CLAWNIFY_TOKEN) return viaClawnify;
   return env[SELF_HOSTED_KEY[service]] ?? null;
 }
 
-function notConnected(env: Bindings, service: "falai" | "elevenlabs") {
+function notConnected(env: Bindings, service: Service) {
   const how =
     env.CREDENTIALS || env.CLAWNIFY_TOKEN
       ? `connect ${PROVIDER_NAMES[service]} under Integrations in Clawnify`
@@ -1598,11 +1608,56 @@ const lipsyncBody = z
     /** Confirms the person in the takes agreed to be lip-synced. Recorded with the job. */
     consent: z.literal(true, { errorMap: () => ({ message: "must be true: the person in the takes agreed to be lip-synced" }) }),
     name: z.string().min(1).max(200).optional(),
+    /** Whose account it runs on: "heygen" (HeyGen directly) or "fal" (fal.ai, HeyGen's model). Default: HeyGen if connected, else fal.ai. */
+    provider: z.enum(["heygen", "fal"]).optional(),
   })
   .strict()
   .refine((b) => Boolean(b.take_asset_ids) !== Boolean(b.takes), {
     message: "Provide either take_asset_ids or takes (not both).",
   });
+
+/** The Clawnify connection behind each lip-sync provider. */
+const LIPSYNC_SERVICE = { heygen: "heygen", fal: "falai" } as const satisfies Record<LipsyncProvider, Service>;
+
+function lipsyncNotConnected(env: Bindings) {
+  const how =
+    env.CREDENTIALS || env.CLAWNIFY_TOKEN ? "connect HeyGen or fal.ai under Integrations in Clawnify" : "set HEYGEN_API_KEY or FAL_KEY";
+  return { error: `Lip sync runs on your own HeyGen or fal.ai account, and neither is connected: ${how}.`, services: ["heygen", "falai"] };
+}
+
+/** Whose account a lip sync runs on (chooseProvider), or the 409 body naming what to connect. */
+async function lipsyncProvider(
+  env: Bindings,
+  wanted?: LipsyncProvider,
+): Promise<{ provider: LipsyncProvider; key: string } | { refusal: { error: string } }> {
+  const chosen = await chooseLipsyncProvider(wanted, (p) => providerKey(env, LIPSYNC_SERVICE[p]));
+  if ("provider" in chosen) return chosen;
+  return { refusal: chosen.missing.length === 1 ? notConnected(env, LIPSYNC_SERVICE[chosen.missing[0]]) : lipsyncNotConnected(env) };
+}
+
+/**
+ * What a lip sync costs at the provider, in dollars, or why that is unknown.
+ * fal.ai bills the output (as long as the voice); HeyGen prices the video it
+ * gets (the base track) and is asked. Throws ProviderError when HeyGen refuses.
+ */
+async function lipsyncEstimate(
+  provider: LipsyncProvider,
+  key: string,
+  voiceSeconds: number,
+  videoSeconds: number,
+): Promise<{ usd: number } | { unknown: string }> {
+  if (provider === "fal") return { usd: lipsyncCostUsd(voiceSeconds) };
+  return estimateHeygenLipsync(key, videoSeconds);
+}
+
+/** A job as the API shows it: an unknown price is null, and it says whose account it runs on. */
+function lipsyncView<T extends LipsyncJob>(job: T) {
+  return {
+    ...job,
+    estimated_cost_usd: job.estimated_cost_known === 0 ? null : job.estimated_cost_usd,
+    runs_on: LIPSYNC_RUNS_ON[lipsyncProviderOf(job)],
+  };
+}
 
 /** A staged copy is reused while it has this long left; the edit reads it within minutes. */
 const STAGE_REUSE_MS = 2 * 60 * 60 * 1000;
@@ -1680,12 +1735,25 @@ app.post("/api/lipsync", async (c) => {
   if (!audioBytes) return c.json({ error: "The voice clip is missing from storage." }, 404);
   const seconds = audioDurationSeconds(new Uint8Array(audioBytes));
   if (seconds === null) return c.json({ error: "The voice clip must be MP3 or WAV." }, 422);
+  const chosen = await lipsyncProvider(c.env, b.provider);
+  if ("refusal" in chosen) return c.json(chosen.refusal, 409);
+  const { provider, key } = chosen;
+  const label = LIPSYNC_PROVIDER_LABEL[provider];
   if (seconds > b.max_seconds) {
+    let price;
+    try {
+      price = await lipsyncEstimate(provider, key, seconds, seconds + LIPSYNC_TAIL_SECONDS);
+    } catch (err) {
+      return c.json(providerFailure(err), 502);
+    }
     return c.json(
       {
         error:
           `The voice clip runs ${Math.round(seconds)} s, over max_seconds (${b.max_seconds}); ` +
-          `it would cost about $${lipsyncCostUsd(seconds).toFixed(2)} at fal.ai. Raise max_seconds if that is intended.`,
+          ("usd" in price
+            ? `it would cost about $${price.usd.toFixed(2)} at ${label}.`
+            : `${label} gave no price for it ahead of time (${price.unknown}).`) +
+          ` Raise max_seconds if that is intended.`,
         audio_seconds: seconds,
       },
       422,
@@ -1704,8 +1772,13 @@ app.post("/api/lipsync", async (c) => {
     seconds,
   );
   if ("error" in plan) return c.json({ error: plan.error, audio_seconds: seconds }, 422);
-  const key = await providerKey(c.env, "falai");
-  if (!key) return c.json(notConnected(c.env, "falai"), 409);
+  // HeyGen is asked before anything is spent, which also checks its key.
+  let estimate;
+  try {
+    estimate = await lipsyncEstimate(provider, key, seconds, plan.seconds);
+  } catch (err) {
+    return c.json(providerFailure(err), 502);
+  }
 
   let edit: { job_id: string };
   let voiceSrc: string;
@@ -1734,30 +1807,38 @@ app.post("/api/lipsync", async (c) => {
   const id = crypto.randomUUID();
   const who = user(c);
   await run(
-    `INSERT INTO lipsync_jobs (id, name, take_asset_ids, audio_asset_id, audio_seconds, estimated_cost_usd,
-       voice_src, edit_job_id, consent_by, consent_caller, consent_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
+    `INSERT INTO lipsync_jobs (id, name, provider, take_asset_ids, audio_asset_id, audio_seconds, estimated_cost_usd,
+       estimated_cost_known, voice_src, edit_job_id, consent_by, consent_caller, consent_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
     [
       id,
       b.name ?? audio.name.replace(/\.[^.]+$/, ""),
+      provider,
       JSON.stringify(plan.pieces.map((p) => takes[p.index].asset.id)),
       audio.id,
       seconds,
-      lipsyncCostUsd(seconds),
+      "usd" in estimate ? estimate.usd : 0,
+      "usd" in estimate ? 1 : 0,
       voiceSrc,
       edit.job_id,
       who?.email ?? null,
       caller(c),
     ],
   );
-  return c.json(await get<LipsyncJob>("SELECT * FROM lipsync_jobs WHERE id = ?", [id]), 202);
+  return c.json(lipsyncView((await get<LipsyncJob>("SELECT * FROM lipsync_jobs WHERE id = ?", [id]))!), 202);
 });
 
 /** Up to this many bytes from each end of a finished clip are read for its length. */
 const MP4_PROBE_BYTES = 1024 * 1024;
 
-function lipsyncIO(env: Bindings, falKey: string): LipsyncIO {
-  return {
+/**
+ * What settle needs, for the job's provider. The cut, the copy into storage,
+ * the library entry and the row are the same for both; submitting, polling and
+ * cleaning up go to the provider, on the user's key (lipsync-providers.ts).
+ */
+function lipsyncIO(env: Bindings, provider: LipsyncProvider, apiKey: string): LipsyncIO {
+  const label = LIPSYNC_PROVIDER_LABEL[provider];
+  const common: Omit<LipsyncIO, keyof ProviderSteps> = {
     async edit(job) {
       const r = await services<{ status: string; url?: string; detail?: string; error?: string }>(
         env,
@@ -1770,13 +1851,13 @@ function lipsyncIO(env: Bindings, falKey: string): LipsyncIO {
     async voiceUrl(job) {
       return (await services<{ url: string }>(env, "/files/presign", { src: job.voice_src, expires_in: 3600 })).url;
     },
-    submit: (videoUrl, audioUrl) => submitLipsync(falKey, { videoUrl, audioUrl }),
-    status: (job) => falStatus(falKey, job.fal_status_url!),
-    result: (job) => falResult(falKey, job.fal_response_url!),
     async keep(url, key) {
       const res = await fetch(url);
-      if (!res.ok && !isTransient(res.status)) throw new LipsyncOutputGone(`fal.ai answered ${res.status} for the video`);
-      if (!res.ok || !res.body) throw new Error(`could not fetch the finished video from fal.ai (${res.status})`);
+      // fal's link is the only one there is, so a refusal means the video is
+      // gone. HeyGen's is a fresh presigned link on every look, so a refusal
+      // is retried with the next one.
+      if (!res.ok && !isTransient(res.status) && provider === "fal") throw new LipsyncOutputGone(`fal.ai answered ${res.status} for the video`);
+      if (!res.ok || !res.body) throw new Error(`could not fetch the finished video from ${label} (${res.status})`);
       const length = Number(res.headers.get("content-length"));
       const size = length > 0 ? await putUpload(key, res.body, "video/mp4") : await putUpload(key, await res.arrayBuffer(), "video/mp4");
       const head = await getUploadRange(key, 0, Math.min(size, MP4_PROBE_BYTES));
@@ -1784,7 +1865,6 @@ function lipsyncIO(env: Bindings, falKey: string): LipsyncIO {
       const bytes = async (r: typeof head) => (r ? new Uint8Array(await new Response(r.data).arrayBuffer()) : new Uint8Array());
       return { size, seconds: mp4Seconds(await bytes(head), await bytes(tail)) };
     },
-    discard: (job) => deleteFalOutput(falKey, job.fal_request_id!),
     async asset(key, size, job) {
       // The clip speaks the voice from its first frame, so the voice's word
       // timings are the clip's (captions).
@@ -1804,19 +1884,22 @@ function lipsyncIO(env: Bindings, falKey: string): LipsyncIO {
       );
     },
   };
+
+  return { ...common, ...providerSteps(provider, apiKey) };
 }
 
-/** A lip sync brought up to date, as stored. Without a fal.ai key it is shown as it was. */
+/** A lip sync brought up to date, as stored. Without its provider's key it is shown as it was. */
 async function lookLipsync(row: LipsyncJob, env: Bindings) {
   if (row.status === "completed" || row.status === "failed") return row;
-  const key = await providerKey(env, "falai");
+  const provider = lipsyncProviderOf(row);
+  const key = await providerKey(env, LIPSYNC_SERVICE[provider]);
   if (!key || !env.CLAWNIFY_TOKEN) return row;
   let out;
   try {
-    out = await settleLipsync(row, lipsyncIO(env, key));
+    out = await settleLipsync(row, lipsyncIO(env, provider, key));
   } catch (err) {
-    // A step failed this time (submitting to fal, copying the result). The
-    // job keeps its status and the next look tries again.
+    // A step failed this time (submitting to the provider, copying the
+    // result). The job keeps its status and the next look tries again.
     console.error(err);
     return row;
   }
@@ -1838,13 +1921,45 @@ app.get("/api/lipsync", async (c) => {
      ORDER BY created_at DESC, id DESC LIMIT ?`,
     after ? [after.created_at, after.created_at, after.id, limit] : [limit],
   );
-  return c.json(await Promise.all(rows.map((r) => lookLipsync(r, c.env))));
+  return c.json(await Promise.all(rows.map(async (r) => lipsyncView(await lookLipsync(r, c.env)))));
+});
+
+// Which accounts lip sync can run on: connected or not, whose terms apply to
+// each, and which one a request without `provider` uses (null: none connected,
+// and `connect` says how). With ?seconds=<voice length>, each connected one
+// also says what a clip that long would cost there, so the user can be asked
+// before anything is started.
+app.get("/api/lipsync/providers", async (c) => {
+  const raw = c.req.query("seconds");
+  const seconds = raw === undefined ? null : Number(raw);
+  if (seconds !== null && !(seconds > 0 && seconds <= LIPSYNC_HARD_MAX_SECONDS)) {
+    return c.json({ error: `seconds must be a voice length over 0 and at most ${LIPSYNC_HARD_MAX_SECONDS}.` }, 422);
+  }
+  const providers = await Promise.all(
+    LIPSYNC_PROVIDER_ORDER.map(async (id) => {
+      const key = await providerKey(c.env, LIPSYNC_SERVICE[id]);
+      const entry: Record<string, unknown> = { id, name: LIPSYNC_PROVIDER_LABEL[id], connected: Boolean(key), runs_on: LIPSYNC_RUNS_ON[id] };
+      if (key && seconds !== null) {
+        try {
+          const price = await lipsyncEstimate(id, key, seconds, seconds + LIPSYNC_TAIL_SECONDS);
+          entry.estimated_cost_usd = "usd" in price ? price.usd : null;
+          if ("unknown" in price) entry.price_note = price.unknown;
+        } catch (err) {
+          entry.estimated_cost_usd = null;
+          entry.price_note = err instanceof Error ? err.message : String(err);
+        }
+      }
+      return entry;
+    }),
+  );
+  const fallback = providers.find((p) => p.connected)?.id ?? null;
+  return c.json({ providers, default: fallback, ...(fallback ? {} : { connect: lipsyncNotConnected(c.env).error }) });
 });
 
 app.get("/api/lipsync/:id", async (c) => {
   const row = await get<LipsyncJob>("SELECT * FROM lipsync_jobs WHERE id = ?", [c.req.param("id")]);
   if (!row) return c.json({ error: "Not found" }, 404);
-  return c.json(await lookLipsync(row, c.env));
+  return c.json(lipsyncView(await lookLipsync(row, c.env)));
 });
 
 // ── video analysis ───────────────────────────────────────────────────

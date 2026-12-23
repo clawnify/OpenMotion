@@ -6,8 +6,10 @@
 //   1. editing  - Clawnify Services' /video/edit cuts the takes into one base
 //                 track exactly as long as the voice (vertical, each take's own
 //                 sound kept: the lip-sync model refuses a silent video).
-//   2. syncing  - fal.ai (HeyGen's lip-sync model) reshapes the mouth in that
-//                 track to the voice.
+//   2. syncing  - HeyGen's lip-sync model reshapes the mouth in that track to
+//                 the voice, on the user's own account: at HeyGen directly
+//                 (their HeyGen key) or through fal.ai (their fal key). Which
+//                 one is the job's `provider`; the steps are the same.
 // One row per job in lipsync_jobs. As with presenters, nothing runs on a clock:
 // whoever looks at a job brings it up to date, and every step is safe to run
 // twice.
@@ -16,10 +18,50 @@
 // take either jumps back to frame one or drops the end of the sentence. We send
 // a base track at least as long as the voice, or refuse before spending.
 //
-// Pure: the routes in index.ts hand in what talks to the services, fal.ai,
-// storage and D1.
+// Pure: the routes in index.ts hand in what talks to the services, the
+// provider, storage and D1.
 
-/** fal.ai's price for HeyGen lip sync (precision), per output second. From fal's model page, read 2026-12-01. */
+/** Where a lip sync runs: the user's HeyGen account, or their fal.ai account with HeyGen's model. */
+export type LipsyncProvider = "heygen" | "fal";
+
+export const PROVIDER_LABEL: Record<LipsyncProvider, string> = { heygen: "HeyGen", fal: "fal.ai" };
+
+/** Whose account a job runs on and whose terms apply: say it wherever a lip sync is started. */
+export const RUNS_ON: Record<LipsyncProvider, string> = {
+  heygen: "Runs on your HeyGen account. HeyGen's terms apply to the video and voice you send.",
+  fal: "Runs on your fal.ai account, with HeyGen's model; fal's and HeyGen's terms apply.",
+};
+
+/** A stored provider, read safely: rows from before HeyGen direct are fal. */
+export function providerOf(job: Pick<LipsyncJob, "provider">): LipsyncProvider {
+  return job.provider === "heygen" ? "heygen" : "fal";
+}
+
+/** Tried in this order when a request names no provider: HeyGen directly, with no one in between, then fal.ai. */
+export const PROVIDER_ORDER = ["heygen", "fal"] as const satisfies readonly LipsyncProvider[];
+
+/**
+ * Whose account a lip sync runs on. Asked for: that provider, if it has a key.
+ * Not asked: the first in PROVIDER_ORDER with a key. Otherwise which ones are
+ * missing (the one asked for, or all of them).
+ */
+export async function chooseProvider(
+  wanted: LipsyncProvider | undefined,
+  keyOf: (provider: LipsyncProvider) => Promise<string | null>,
+): Promise<{ provider: LipsyncProvider; key: string } | { missing: LipsyncProvider[] }> {
+  for (const provider of wanted ? [wanted] : PROVIDER_ORDER) {
+    const key = await keyOf(provider);
+    if (key) return { provider, key };
+  }
+  return { missing: wanted ? [wanted] : [...PROVIDER_ORDER] };
+}
+
+/**
+ * fal.ai's price for HeyGen lip sync (precision), per output second. From fal's model page, read 2026-12-01.
+ * HeyGen direct has no published API price (its self-serve prices sit behind
+ * the platform.heygen.com sign-in, checked 2026-12-23): its jobs are priced by
+ * HeyGen's own estimate for the account (providers.ts estimateHeygenLipsync).
+ */
 export const USD_PER_SECOND = 0.1;
 
 /** Seconds of footage added past the voice's end, so the base never runs short of it. */
@@ -170,20 +212,24 @@ export interface LipsyncJob {
   id: string;
   name: string;
   status: "editing" | "syncing" | "completed" | "failed";
+  provider: LipsyncProvider;
   /** JSON array of media-library ids, in the order used. */
   take_asset_ids: string;
   audio_asset_id: string;
   audio_seconds: number;
   estimated_cost_usd: number;
+  /** 0 when the provider could not price the job ahead of time: estimated_cost_usd is then not a price. */
+  estimated_cost_known: number;
   /** Where the services read the voice: "file:stage/..." */
   voice_src: string;
   edit_job_id: string;
   fal_request_id: string | null;
   fal_status_url: string | null;
   fal_response_url: string | null;
+  heygen_lipsync_id: string | null;
   asset_id: string | null;
   error: string | null;
-  /** Set on a finished clip whose length is off the voice's: words may be missing. */
+  /** Set on a finished clip whose length is off the voice's (words may be missing), or when the provider's copy could not be deleted. */
   warning: string | null;
   consent_by: string | null;
   consent_caller: string;
@@ -196,27 +242,42 @@ export type LipsyncView = LipsyncJob & { phase?: "queued" | "running" };
 
 export class OutputGone extends Error {}
 
-type Patch = Partial<
-  Pick<LipsyncJob, "status" | "fal_request_id" | "fal_status_url" | "fal_response_url" | "asset_id" | "error" | "warning">
->;
+/** The provider's ids for a submitted job, as stored. */
+export type Submitted = Partial<Pick<LipsyncJob, "fal_request_id" | "fal_status_url" | "fal_response_url" | "heygen_lipsync_id">>;
 
+type Patch = Partial<Pick<LipsyncJob, "status" | "asset_id" | "error" | "warning">> & Submitted;
+
+/**
+ * What settle needs from the world. index.ts builds one per job, for the
+ * job's provider: settle itself never knows which provider it talks to.
+ */
 export interface SettleIO {
-  /** /video/edit job: still running, failed (why), or done (a link fal can fetch). */
+  /** /video/edit job: still running, failed (why), or done (a link the provider can fetch). */
   edit(job: LipsyncJob): Promise<{ state: "running" } | { state: "failed"; error: string } | { state: "done"; url: string }>;
-  /** A link fal can fetch the voice from. */
+  /** A link the provider can fetch the voice from. */
   voiceUrl(job: LipsyncJob): Promise<string>;
-  submit(videoUrl: string, audioUrl: string): Promise<{ request_id: string; status_url: string; response_url: string }>;
+  /** Start the lip sync; returns the provider's ids to store. Throws on a transient failure. */
+  submit(videoUrl: string, audioUrl: string, job: LipsyncJob): Promise<Submitted>;
   status(job: LipsyncJob): Promise<"IN_QUEUE" | "IN_PROGRESS" | "COMPLETED">;
   result(job: LipsyncJob): Promise<{ videoUrl: string } | { error: string }>;
   /** Copy the finished video into the app's uploads under `key`; returns its bytes' size and length in seconds (null if unreadable). */
   keep(url: string, key: string): Promise<{ size: number; seconds: number | null }>;
-  discard(job: LipsyncJob): Promise<void>;
+  /**
+   * Remove the provider's copy, after the clip is saved or the job failed.
+   * Never fails the job: returns a note to record when the copy stays.
+   */
+  discard(job: LipsyncJob, outcome: "completed" | "failed"): Promise<string | void>;
   asset(key: string, size: number, job: LipsyncJob): Promise<string>;
   update(id: string, patch: Patch): Promise<void>;
 }
 
 export function lipsyncKey(falRequestId: string): string {
   return `lipsync/${falRequestId}.mp4`;
+}
+
+/** Where a finished clip is kept in the app's uploads. */
+export function outputKey(job: LipsyncJob): string {
+  return providerOf(job) === "heygen" ? lipsyncKey(`heygen-${job.heygen_lipsync_id}`) : lipsyncKey(job.fal_request_id!);
 }
 
 /** The library name of a finished clip. Says it is generated, wherever the file travels. */
@@ -246,15 +307,25 @@ export async function settle(job: LipsyncJob, io: SettleIO, now = Date.now()): P
       if (stalled) return fail("Cutting the takes did not finish within 2 hours. Try again.");
       return { ...job, phase: "running" };
     }
-    // The base is ready: hand it and the voice to fal. Throws on a transient
-    // failure, so the job stays editing and the next look submits.
-    const fal = await io.submit(edit.url, await io.voiceUrl(job));
-    const patch = { status: "syncing" as const, fal_request_id: fal.request_id, fal_status_url: fal.status_url, fal_response_url: fal.response_url };
+    // The base is ready: hand it and the voice to the provider. Throws on a
+    // transient failure, so the job stays editing and the next look submits.
+    const submitted = await io.submit(edit.url, await io.voiceUrl(job), job);
+    const patch = { status: "syncing" as const, ...submitted };
     await io.update(job.id, patch);
     return { ...job, ...patch, phase: "queued" };
   }
 
   // syncing
+  const label = PROVIDER_LABEL[providerOf(job)];
+  // A job that failed at the provider: drop the provider's copy too, and say
+  // so if that did not work. The failure stands either way.
+  const failSynced = async (error: string): Promise<LipsyncView> => {
+    const failed = await fail(error);
+    const note = await io.discard(job, "failed").catch(() => undefined);
+    if (!note) return failed;
+    await io.update(job.id, { warning: note });
+    return { ...failed, warning: note };
+  };
   let status;
   try {
     status = await io.status(job);
@@ -262,23 +333,27 @@ export async function settle(job: LipsyncJob, io: SettleIO, now = Date.now()): P
     return job;
   }
   if (status !== "COMPLETED") {
-    if (stalled) return fail("fal.ai did not finish within 2 hours. Try again.");
+    if (stalled) return failSynced(`${label} did not finish within 2 hours. Try again.`);
     return { ...job, phase: status === "IN_PROGRESS" ? "running" : "queued" };
   }
   const out = await io.result(job);
-  if ("error" in out) return fail(out.error);
-  const key = lipsyncKey(job.fal_request_id!);
+  if ("error" in out) return failSynced(out.error);
+  const key = outputKey(job);
   let kept;
   try {
     kept = await io.keep(out.videoUrl, key);
   } catch (err) {
-    if (err instanceof OutputGone) return fail("The video expired at fal.ai before it was saved. Try again.");
+    if (err instanceof OutputGone) return failSynced(`The video expired at ${label} before it was saved. Try again.`);
     throw err;
   }
-  const warning = lengthWarning(kept.seconds, job.audio_seconds);
+  const lengthNote = lengthWarning(kept.seconds, job.audio_seconds);
   const assetId = await io.asset(key, kept.size, job);
-  await io.update(job.id, { status: "completed", asset_id: assetId, warning });
-  await io.discard(job).catch(() => undefined);
+  await io.update(job.id, { status: "completed", asset_id: assetId, warning: lengthNote });
+  // Only once the clip is saved and the job says so: a copy deleted earlier
+  // could not be fetched again if saving failed.
+  const note = await io.discard(job, "completed").catch(() => undefined);
+  const warning = note ? [lengthNote, note].filter(Boolean).join(" ") : lengthNote;
+  if (note) await io.update(job.id, { warning });
   return { ...job, status: "completed", asset_id: assetId, warning };
 }
 
