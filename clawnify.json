@@ -16,7 +16,7 @@
     "framework": "react+hono",
     "database": true,
     "storage": true,
-    "credentials": ["falai", "elevenlabs"]
+    "credentials": ["falai", "elevenlabs", "heygen"]
   },
   "deploy": {
     "subtitle": "Compose videos as HTML on a timeline, drop in your logo and product demos, and render to MP4.",
