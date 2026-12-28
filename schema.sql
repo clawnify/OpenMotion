@@ -23,7 +23,44 @@ CREATE TABLE IF NOT EXISTS compositions (
   -- never rendered. origin: JSON {app, path, label}, where "Use in edit"
   -- sends the finished graphic back.
   guide_key TEXT,
-  origin TEXT
+  origin TEXT,
+  -- The series this video belongs to (series.id), or null for none. No
+  -- REFERENCES: deleting a series clears it on its videos in the API, and the
+  -- videos stay. position: its place in the series, 1 first; null sorts last.
+  series_id TEXT,
+  position INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_compositions_series ON compositions(series_id, position);
+
+-- Series: a named set of videos on one subject, made to one format, in order
+-- (explainers of one product, a weekly tip, a course). The agent reads it
+-- before it writes each video in the series, so the format is said once here
+-- instead of in every prompt. Videos join it through compositions.series_id.
+CREATE TABLE IF NOT EXISTS series (
+  -- UUIDv4, like compositions.id.
+  id TEXT PRIMARY KEY DEFAULT (
+    lower(hex(randomblob(4))) || '-' ||
+    lower(hex(randomblob(2))) || '-4' ||
+    substr(lower(hex(randomblob(2))), 2) || '-' ||
+    substr('89ab', abs(random()) % 4 + 1, 1) ||
+    substr(lower(hex(randomblob(2))), 2) || '-' ||
+    lower(hex(randomblob(6)))
+  ),
+  name TEXT NOT NULL,
+  -- The subject, in one line.
+  description TEXT NOT NULL DEFAULT '',
+  -- A page about the subject, for whoever writes the videos.
+  url TEXT,
+  -- The format brief: length, intro and outro, tone, which voice says what.
+  notes TEXT NOT NULL DEFAULT '',
+  -- A template id (shared/templates.ts) a new video in the series starts
+  -- from, or null to start from a shape like any other video.
+  template TEXT,
+  -- An ElevenLabs voice id, passed to POST /api/speech for the series' voiceovers.
+  voice_id TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 -- Media library: logos, product-demo clips, images the user uploads. Stored in

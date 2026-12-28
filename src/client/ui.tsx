@@ -119,7 +119,9 @@ export function Dialog({
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    // An Escape a popover inside already used to close itself arrives
+    // default-prevented (Radix), and closes only that popover.
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && onClose();
     window.addEventListener("keydown", onKey);
     ref.current?.querySelector<HTMLElement>("[data-autofocus]")?.focus();
     return () => window.removeEventListener("keydown", onKey);
@@ -224,9 +226,10 @@ export function PopoverContent({
   );
 }
 
-export function Command({ label, children }: { label: string; children: React.ReactNode }) {
+/** `selected`: the value of the item picked now, highlighted when the list opens. */
+export function Command({ label, selected, children }: { label: string; selected?: string; children: React.ReactNode }) {
   return (
-    <CommandPrimitive label={label} loop>
+    <CommandPrimitive label={label} loop defaultValue={selected}>
       <CommandPrimitive.List className="max-h-96 overflow-y-auto p-1">{children}</CommandPrimitive.List>
     </CommandPrimitive>
   );

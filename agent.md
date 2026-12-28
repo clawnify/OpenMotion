@@ -36,6 +36,9 @@ The app opens the chat with a draft the user sends:
   clip and its start time. The chat context carries the open video as a record
   of type `composition` with its `id`. Change that composition with
   `PUT /api/compositions/{id}`; do not create a new one.
+- From a series page: `Make the next video in the OpenMotion series "<name>":
+  <brief>`. The chat context carries the series as a record of type `series`
+  with its `id`. Make the video in that series (see Series).
 
 The editor reloads the preview after your write and keeps the playhead where
 it was. When the user has unsaved edits it asks them before taking your
@@ -82,6 +85,35 @@ The user can also set it from the chat ("our colours are …"):
 Fonts does not know is refused with 400: names are case sensitive),
 `logo_asset_id` (an image asset), `notes`. `DELETE /api/brand` clears it.
 Changing the brand does not restyle existing videos: offer to, one at a time.
+
+## Series
+
+A series is a set of videos on one subject, made to one format, in order (a
+product's explainers, a weekly tip). Its `notes` are the format: length, intro
+and outro, tone, which voice says what. It can name a `template` its new
+videos start from and a `voice_id` for their voiceovers.
+
+When the user asks for several videos on one subject:
+
+1. `GET /api/series` and reuse the series on that subject. If there is none,
+   `POST /api/series { name, description, url?, notes, template?, voice_id? }`
+   (`description` is the subject in one line), with the format they gave in
+   `notes`. No format given: ask once, and write the answer there.
+2. Before each video, `GET /api/series/{id}`. Follow its `notes`, pass its
+   `voice_id` to `POST /api/speech`, and look at the videos already in it so
+   the new one continues them instead of repeating them.
+3. Make it in the series: `POST /api/compositions { series_id, name, … }`. It
+   goes last. Sent without a `template`, `html` or size of its own, it starts
+   from the series' template.
+4. Keep the order: `PUT /api/series/{id}/order { ids }`, every video in it
+   once, first to last. A video made another way (a product demo) joins with
+   `PUT /api/compositions/{id} { series_id }`.
+
+The format lives in the notes. Do not ask the user for it again with each
+video, and do not copy it into each video's description. A video that has a
+`series_id` follows that series' notes whenever you change it. A new format
+goes in the notes (`PUT /api/series/{id} { notes }`) and applies to the
+videos made after it; offer to redo the earlier ones, one at a time.
 
 ## Composition format (HyperFrames)
 
@@ -709,14 +741,20 @@ captions only to a demo you will not rebuild.
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET  | `/api/compositions` | List compositions |
+| GET  | `/api/compositions` | List compositions: `?series_id=<id>` one series in order, `?series_id=none` the ones in no series |
 | GET  | `/api/compositions/{id}` | Get one (includes `html` and `lint`) |
-| POST | `/api/compositions` | Create `{ name, description?, html?, fps? }`, or from a template `{ template, name? }` (see Templates), or a graphic with `width, height, duration, guide?, origin?` (see Graphics for another app) → the row with `lint` |
+| POST | `/api/compositions` | Create `{ name, description?, html?, fps?, series_id? }`, or from a template `{ template, name? }` (see Templates), or a graphic with `width, height, duration, guide?, origin?` (see Graphics for another app) → the row with `lint` |
 | POST | `/api/demos/outline` | A page's screenshot and visible controls, after optional steps (plan a demo) |
 | POST | `/api/demos` | Make a product demo of a link, or refresh one (`composition_id`) |
 | POST | `/api/compositions/screen-demo` | Build a product demo from stills you already have |
-| PUT  | `/api/compositions/{id}` | Update any of `name/description/html/fps` → the row with `lint` |
+| PUT  | `/api/compositions/{id}` | Update any of `name/description/html/fps`, `series_id` (null takes it out), `position` → the row with `lint` |
 | DELETE | `/api/compositions/{id}` | Delete |
+| GET  | `/api/series` | Every series by name with its `video_count` (no notes) |
+| GET  | `/api/series/{id}` | One series: its `notes`, `template`, `voice_id` and its `videos` in order |
+| POST | `/api/series` | Create `{ name, description?, url?, notes?, template?, voice_id? }` → the series |
+| PUT  | `/api/series/{id}` | Change any series field (partial; `null` clears) → the series |
+| PUT  | `/api/series/{id}/order` | Reorder `{ ids }`: every video in it once, first to last → the series |
+| DELETE | `/api/series/{id}` | Delete the series; its videos stay, in no series |
 | GET  | `/api/brand` | The brand: colours, fonts, logo (with its `key`), notes, and `set` |
 | PUT  | `/api/brand` | Change any brand field (partial; `null` clears) → the brand |
 | DELETE | `/api/brand` | Clear the brand |
