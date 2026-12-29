@@ -143,6 +143,10 @@ interface Composition {
   guide_key: string | null;
   /** JSON {app, path, label}: where a graphic goes back to. */
   origin: string | null;
+  /** The series it is in (see Series below), or null. */
+  series_id: string | null;
+  /** Its place in that series, 1 first; null sorts last. */
+  position: number | null;
 }
 
 /** A composition as the API answers it: its origin read, its guide as a URL. */
@@ -155,8 +159,16 @@ function compOut(row: Composition) {
   };
 }
 
+// Every video, last edited first. ?series_id=<id>: that series' videos in
+// their order; ?series_id=none: the videos in no series.
 app.get("/api/compositions", async (c) => {
-  const rows = await query<Composition>("SELECT * FROM compositions ORDER BY updated_at DESC");
+  const series = c.req.query("series_id");
+  const rows =
+    series === undefined
+      ? await query<Composition>("SELECT * FROM compositions ORDER BY updated_at DESC")
+      : series === "none"
+        ? await query<Composition>(`SELECT * FROM compositions WHERE ${NO_SERIES} ORDER BY updated_at DESC`)
+        : await query<Composition>(`SELECT * FROM compositions WHERE series_id = ? ORDER BY ${SERIES_ORDER}`, [series]);
   return c.json(rows.map(compOut));
 });
 
@@ -185,7 +197,9 @@ const RENDER_FPS = [24, 30, 60];
 // places empty (shared/templates.ts), or with width/height/duration a graphic
 // for another app's footage: a transparent canvas of that size, optionally
 // with a guide frame and an origin to send it back to (shared/graphic.ts).
-// OpenVideo calls this through the platform's app proxy.
+// OpenVideo calls this through the platform's app proxy. With `series_id` it
+// goes last in that series, and starts from the series' template when the
+// request brings no template, HTML or size of its own.
 app.post("/api/compositions", async (c) => {
   const b = await c.req.json<
     Partial<Pick<Composition, "name" | "description" | "html" | "fps">> & {
@@ -195,14 +209,23 @@ app.post("/api/compositions", async (c) => {
       guide?: string;
       origin?: unknown;
       template?: string;
+      series_id?: unknown;
     }
   >();
-  const template = b.template === undefined ? undefined : templateOf(b.template);
+  const sized = b.width !== undefined || b.height !== undefined || b.duration !== undefined;
+  let template = b.template === undefined ? undefined : templateOf(b.template);
   if (b.template !== undefined) {
     if (!template) return c.json({ error: `template must be one of: ${TEMPLATES.map((t) => t.id).join(", ")}` }, 400);
-    if (b.html || b.width !== undefined || b.height !== undefined || b.duration !== undefined) {
+    if (b.html || sized) {
       return c.json({ error: "a template sets its own HTML and size: send template alone, then change the video it makes" }, 400);
     }
+  }
+  let series: Series | undefined;
+  if (b.series_id !== undefined && b.series_id !== null) {
+    if (typeof b.series_id !== "string") return c.json({ error: "series_id is the id of a series" }, 400);
+    series = await get<Series>("SELECT * FROM series WHERE id = ?", [b.series_id]);
+    if (!series) return c.json({ error: "series_id: no such series" }, 400);
+    if (!template && !b.html && !sized && series.template) template = templateOf(series.template);
   }
   const name = b.name?.trim() || template?.name;
   if (!name) return c.json({ error: "name is required" }, 400);
@@ -217,7 +240,6 @@ app.post("/api/compositions", async (c) => {
 
   let html = template ? templateHtml(template, await loadBrand()) : (b.html ?? "");
   let fps = b.fps ?? 30;
-  const sized = b.width !== undefined || b.height !== undefined || b.duration !== undefined;
   if (sized) {
     const ok = (n: unknown, min: number, max: number) => typeof n === "number" && Number.isFinite(n) && n >= min && n <= max;
     if (!ok(b.width, 16, 4096) || !ok(b.height, 16, 4096) || !Number.isInteger(b.width) || !Number.isInteger(b.height)) {
@@ -247,9 +269,22 @@ app.post("/api/compositions", async (c) => {
     await putUpload(guideKey, bytes, m[1]);
   }
 
+  // Its place is worked out in the same statement, so two videos made at once
+  // never share one.
   await run(
-    "INSERT INTO compositions (id, name, description, html, fps, guide_key, origin) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    [id, name, b.description ?? "", html, fps, guideKey, origin ? JSON.stringify(origin) : null],
+    `INSERT INTO compositions (id, name, description, html, fps, guide_key, origin, series_id, position)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${series ? NEXT_POSITION : "NULL"})`,
+    [
+      id,
+      name,
+      b.description ?? "",
+      html,
+      fps,
+      guideKey,
+      origin ? JSON.stringify(origin) : null,
+      series?.id ?? null,
+      ...(series ? [series.id] : []),
+    ],
   );
   const row = await get<Composition>("SELECT * FROM compositions WHERE id = ?", [id]);
   return c.json(row && (await withLint(row)), 201);
@@ -566,14 +601,43 @@ app.post("/api/demos", async (c) => {
   return c.json({ ...(row && (await withLint(row))), warnings: [...captured.warnings, ...notes] }, existing ? 200 : 201);
 });
 
+// Partial: what the body leaves out stays. `series_id` moves the video into a
+// series (last, unless `position` says where) or, with null, out of it;
+// `position` alone moves it within its series.
 app.put("/api/compositions/:id", async (c) => {
   const id = c.req.param("id");
   const existing = await get<Composition>("SELECT * FROM compositions WHERE id = ?", [id]);
   if (!existing) return c.json({ error: "Not found" }, 404);
   const b = await c.req.json<Partial<Composition>>();
+  let seriesId = existing.series_id;
+  let position: number | null | "last" = existing.position;
+  if (b.series_id !== undefined && b.series_id !== existing.series_id) {
+    if (b.series_id !== null && typeof b.series_id !== "string") {
+      return c.json({ error: "series_id is the id of a series, or null for none" }, 400);
+    }
+    if (b.series_id !== null && !(await get("SELECT id FROM series WHERE id = ?", [b.series_id]))) {
+      return c.json({ error: "series_id: no such series" }, 400);
+    }
+    seriesId = b.series_id;
+    position = seriesId === null ? null : "last";
+  }
+  if (b.position !== undefined && b.position !== null) {
+    if (!Number.isInteger(b.position) || b.position < 1) return c.json({ error: "position is a whole number from 1" }, 400);
+    if (seriesId === null) return c.json({ error: "position is a place in a series, and this video is in none" }, 400);
+    position = b.position;
+  }
   await run(
-    `UPDATE compositions SET name = ?, description = ?, html = ?, fps = ?, updated_at = datetime('now') WHERE id = ?`,
-    [b.name ?? existing.name, b.description ?? existing.description, b.html ?? existing.html, b.fps ?? existing.fps, id],
+    `UPDATE compositions SET name = ?, description = ?, html = ?, fps = ?, series_id = ?,
+       position = ${position === "last" ? NEXT_POSITION : "?"}, updated_at = datetime('now') WHERE id = ?`,
+    [
+      b.name ?? existing.name,
+      b.description ?? existing.description,
+      b.html ?? existing.html,
+      b.fps ?? existing.fps,
+      seriesId,
+      position === "last" ? seriesId : position,
+      id,
+    ],
   );
   const row = await get<Composition>("SELECT * FROM compositions WHERE id = ?", [id]);
   return c.json(row && (await withLint(row)));
@@ -592,6 +656,150 @@ app.get("/api/compositions/:id/preview", async (c) => {
   const row = await get<Composition>("SELECT html, guide_key FROM compositions WHERE id = ?", [c.req.param("id")]);
   if (!row) return c.text("Not found", 404);
   return c.html(previewDoc(row.html, row.guide_key ? `/api/uploads/${encodeURIComponent(row.guide_key)}` : null));
+});
+
+// ── Series ───────────────────────────────────────────────────────────
+// A named set of videos on one subject, made to one format, in order. The
+// agent reads one (notes, template, voice_id) before it writes each video in
+// it, so the format is said once. A video holds the series' id and its place
+// (compositions.series_id, position); deleting a series keeps its videos.
+
+interface Series {
+  id: string;
+  name: string;
+  /** The subject, in one line. */
+  description: string;
+  url: string | null;
+  /** The format brief the agent follows for every video in the series. */
+  notes: string;
+  /** A TemplateId a new video in the series starts from. */
+  template: string | null;
+  /** The ElevenLabs voice for the series' voiceovers. */
+  voice_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Videos in no series: none set, or one whose series is gone (a series
+ *  deleted while a video was being added to it). */
+const NO_SERIES = "NOT EXISTS (SELECT 1 FROM series s WHERE s.id = compositions.series_id)";
+/** A series' videos in order: by position, unplaced last, then as they were made. */
+const SERIES_ORDER = "position ASC NULLS LAST, created_at ASC, rowid ASC";
+/** After the last video of the series named by its one parameter. */
+const NEXT_POSITION = "(SELECT COALESCE(MAX(position), 0) + 1 FROM compositions WHERE series_id = ?)";
+
+/** One line: trimmed, its runs of whitespace (a pasted line break) one space. */
+const oneLine = (max: number) => z.string().transform((v) => v.trim().replace(/\s+/g, " ")).pipe(z.string().max(max));
+/** Optional text: empty is null. */
+const orNull = (s: z.ZodType<string>) => s.transform((v) => v || null).nullable();
+const seriesBody = z
+  .object({
+    name: oneLine(120).pipe(z.string().min(1, "a series needs a name")),
+    description: oneLine(300),
+    // Shown as a link, so only a web address.
+    url: orNull(oneLine(2000).refine((v) => !v || /^https?:\/\/\S+$/i.test(v), "a link starts with http:// or https://")),
+    notes: z.string().trim().max(8000),
+    template: z
+      .string()
+      .refine((v) => templateOf(v), `template must be one of: ${TEMPLATES.map((t) => t.id).join(", ")}`)
+      .nullable(),
+    voice_id: orNull(oneLine(100)),
+  })
+  .partial()
+  .strict();
+
+/** A series with its videos in order, each as GET /api/compositions shows it. */
+async function seriesView(id: string) {
+  const series = await get<Series>("SELECT * FROM series WHERE id = ?", [id]);
+  if (!series) return null;
+  const videos = await query<Composition>(`SELECT * FROM compositions WHERE series_id = ? ORDER BY ${SERIES_ORDER}`, [id]);
+  return { ...series, video_count: videos.length, videos: videos.map(compOut) };
+}
+
+// Every series by name, with how many videos it holds. Light: no notes and no
+// videos, which GET /api/series/:id has.
+app.get("/api/series", async (c) => {
+  const rows = await query<Omit<Series, "notes"> & { video_count: number }>(
+    `SELECT s.id, s.name, s.description, s.url, s.template, s.voice_id, s.created_at, s.updated_at,
+       (SELECT COUNT(*) FROM compositions c WHERE c.series_id = s.id) AS video_count
+     FROM series s ORDER BY s.name COLLATE NOCASE, s.created_at`,
+  );
+  return c.json(rows);
+});
+
+app.get("/api/series/:id", async (c) => {
+  const view = await seriesView(c.req.param("id"));
+  return view ? c.json(view) : c.json({ error: "Not found" }, 404);
+});
+
+app.post("/api/series", async (c) => {
+  const parsed = seriesBody.required({ name: true }).safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "Invalid series", problems: problems(parsed.error) }, 400);
+  const b = parsed.data;
+  const id = crypto.randomUUID();
+  await run("INSERT INTO series (id, name, description, url, notes, template, voice_id) VALUES (?, ?, ?, ?, ?, ?, ?)", [
+    id,
+    b.name,
+    b.description ?? "",
+    b.url ?? null,
+    b.notes ?? "",
+    b.template ?? null,
+    b.voice_id ?? null,
+  ]);
+  return c.json(await seriesView(id), 201);
+});
+
+// Partial: what the body leaves out stays, null clears an optional field.
+app.put("/api/series/:id", async (c) => {
+  const id = c.req.param("id");
+  const existing = await get<Series>("SELECT * FROM series WHERE id = ?", [id]);
+  if (!existing) return c.json({ error: "Not found" }, 404);
+  const parsed = seriesBody.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "Invalid series", problems: problems(parsed.error) }, 400);
+  const next = { ...existing, ...parsed.data };
+  await run(
+    `UPDATE series SET name = ?, description = ?, url = ?, notes = ?, template = ?, voice_id = ?, updated_at = datetime('now')
+     WHERE id = ?`,
+    [next.name, next.description, next.url, next.notes, next.template, next.voice_id, id],
+  );
+  return c.json(await seriesView(id));
+});
+
+// The series' order in one call: `ids` lists every video in it once, first
+// to last. One statement, so an order is never half applied.
+app.put("/api/series/:id/order", async (c) => {
+  const id = c.req.param("id");
+  if (!(await get("SELECT id FROM series WHERE id = ?", [id]))) return c.json({ error: "Not found" }, 404);
+  const parsed = z.object({ ids: z.array(z.string()).max(1000) }).strict().safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "Invalid order", problems: problems(parsed.error) }, 400);
+  const ids = parsed.data.ids;
+  const inSeries = new Set((await query<{ id: string }>("SELECT id FROM compositions WHERE series_id = ?", [id])).map((r) => r.id));
+  const wrong = [
+    ...ids.filter((v, i) => ids.indexOf(v) !== i).map((v) => `${v} is listed twice`),
+    ...ids.filter((v) => !inSeries.has(v)).map((v) => `${v} is not in this series`),
+    ...[...inSeries].filter((v) => !ids.includes(v)).map((v) => `${v} is missing`),
+  ];
+  if (wrong.length) return c.json({ error: "ids must list every video in this series once", problems: wrong }, 400);
+  await run("UPDATE compositions SET position = (SELECT key + 1 FROM json_each(?) WHERE value = compositions.id) WHERE series_id = ?", [
+    JSON.stringify(ids),
+    id,
+  ]);
+  return c.json(await seriesView(id));
+});
+
+// The videos stay, in no series. Cleared before the series goes, and in one
+// transaction where D1 is bound (its batch); elsewhere one after the other,
+// so a stop in between leaves an empty series to delete again.
+app.delete("/api/series/:id", async (c) => {
+  const id = c.req.param("id");
+  const steps: [string, string[]][] = [
+    ["UPDATE compositions SET series_id = NULL, position = NULL WHERE series_id = ?", [id]],
+    ["DELETE FROM series WHERE id = ?", [id]],
+  ];
+  const db = c.env.DB;
+  if (db) await db.batch(steps.map(([sql, params]) => db.prepare(sql).bind(...params)));
+  else for (const [sql, params] of steps) await run(sql, params);
+  return c.json({ ok: true });
 });
 
 // ── Brand ────────────────────────────────────────────────────────────

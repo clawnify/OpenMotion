@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AppNav,
@@ -11,7 +11,7 @@ import {
   useHostNavigate,
 } from "@clawnify/app/client";
 import { starterHtml } from "./starter";
-import { TEMPLATES, type Template } from "../shared/templates";
+import { TEMPLATES, templateOf, type Template, type TemplateId } from "../shared/templates";
 import { EXPORT_FORMATS, type ExportFormat } from "../shared/export-format";
 import { returnPath, type GraphicOrigin } from "../shared/graphic";
 import { FORMATS, formatOf, frameOf, ratioLabel, withFrame } from "../shared/format";
@@ -48,13 +48,18 @@ import {
   CornerDownLeft,
   PictureInPicture2,
   Rows2,
+  ListVideo,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 import {
   Command,
   CommandGroup,
   CommandItem,
   ConfirmDialog,
+  Dialog,
   EmptyState,
+  Kbd,
   Popover,
   PopoverContent,
   PopoverTrigger,
@@ -84,6 +89,27 @@ interface Composition {
   origin?: GraphicOrigin | null;
   /** The frame shown behind a graphic in the preview. */
   guide_url?: string | null;
+  /** The series it is in, and its place there. */
+  series_id?: string | null;
+  position?: number | null;
+}
+
+/** GET /api/series: a series in the list, without its notes. */
+interface SeriesSummary {
+  id: string;
+  name: string;
+  /** The subject, in one line. */
+  description: string;
+  url: string | null;
+  template: TemplateId | null;
+  voice_id: string | null;
+  video_count: number;
+}
+
+/** GET /api/series/:id: the series with its notes and its videos in order. */
+interface SeriesView extends SeriesSummary {
+  notes: string;
+  videos: Composition[];
 }
 
 interface Asset {
@@ -121,8 +147,9 @@ interface BrandView extends Brand {
 // ── api ──────────────────────────────────────────────────────────────
 
 async function errText(r: Response): Promise<string> {
-  const j = (await r.json().catch(() => ({}))) as { error?: string };
-  return j.error || r.statusText;
+  const j = (await r.json().catch(() => ({}))) as { error?: string; problems?: string[] };
+  const why = Array.isArray(j.problems) && j.problems.length ? ` (${j.problems.join("; ")})` : "";
+  return (j.error || r.statusText) + why;
 }
 
 const api = {
@@ -170,12 +197,13 @@ function useRouter() {
 export function App() {
   const { path, navigate } = useRouter();
   // "/" → gallery; "/media" → the media library; "/brand" → the brand;
-  // "/<id>" → composition editor.
+  // "/series/<id>" → a series; "/<id>" → composition editor.
   const route = decodeURIComponent(path.replace(/^\/+|\/+$/g, ""));
-  const id = route === "brand" || route === "media" ? "" : route;
+  const seriesId = route.startsWith("series/") ? route.slice("series/".length) : "";
+  const id = route === "brand" || route === "media" || seriesId ? "" : route;
 
   // One navigation: the app's own sidebar opened directly, the dashboard's
-  // sidebar inside Clawnify. A video's editor sits under Videos.
+  // sidebar inside Clawnify. A video's editor and a series sit under Videos.
   const nav = [
     { id: "videos", label: "Videos", href: "/", icon: "video", home: true },
     { id: "media", label: "Media", href: "/media", icon: "image" },
@@ -210,6 +238,8 @@ export function App() {
         <BrandPage />
       ) : route === "media" ? (
         <MediaPage />
+      ) : seriesId ? (
+        <SeriesPage key={seriesId} id={seriesId} navigate={navigate} />
       ) : id ? (
         <EditorRoute id={id} navigate={navigate} />
       ) : (
@@ -244,18 +274,24 @@ function fmtDate(s: string): string {
 }
 
 function Gallery({ navigate }: { navigate: (to: string) => void }) {
+  // The videos in no series; the ones in a series are counted on its row.
   const [comps, setComps] = useState<Composition[] | null>(null);
+  const [series, setSeries] = useState<SeriesSummary[]>([]);
   const [creating, setCreating] = useState(false);
+  const [newSeries, setNewSeries] = useState(false);
   const hasChat = useHasChat();
   const [brand] = useBrand();
 
   const load = useCallback(() => {
-    api.get<Composition[]>("/api/compositions").then(setComps).catch(() => setComps([]));
+    api.get<SeriesSummary[]>("/api/series").then(setSeries).catch(() => setSeries([]));
+    api.get<Composition[]>("/api/compositions?series_id=none").then(setComps).catch(() => setComps([]));
   }, []);
   useEffect(load, [load]);
   // The agent made or changed a video from the chat: show it without a reload.
   useHostChanges(load);
   useChatContext({ label: "Videos" });
+  const total = comps === null ? 0 : comps.length + series.reduce((n, s) => n + s.video_count, 0);
+  const empty = comps !== null && comps.length === 0 && series.length === 0;
 
   async function newVideo(shape: Shape) {
     setCreating(true);
@@ -290,25 +326,32 @@ function Gallery({ navigate }: { navigate: (to: string) => void }) {
     <main className="flex-1 overflow-y-auto">
       <div className="max-w-6xl mx-auto px-6 py-8">
         {/* Toolbar grammar: identity left, the one solid action right. */}
-        <div className="flex items-start justify-between gap-4 mb-6">
-          <div>
+        <div className="flex flex-wrap items-start justify-between gap-4 mb-6">
+          <div className="min-w-0 flex-1 basis-64">
             <h1 className="text-heading-1">
               Your videos
-              {comps && comps.length > 0 && (
-                <span className="ml-2 text-data text-muted tabular-nums">{comps.length}</span>
-              )}
+              {total > 0 && <span className="ml-2 text-data text-muted tabular-nums">{total}</span>}
             </h1>
             <p className="text-body-sm text-muted mt-0.5">
               Graphics you make from scratch: titles, intros, lower thirds. Built on a timeline,
               rendered to MP4.
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2">
             <button onClick={() => navigate("/brand")} className={btnGhost} title="The colours, fonts and logo your videos use">
               {brand && brandColors(brand).length ? <Swatches brand={brand} /> : <Palette className="w-4 h-4" />}
               Brand
             </button>
-            {comps && comps.length > 0 && (
+            {comps !== null && (
+              <button
+                onClick={() => setNewSeries(true)}
+                className={btnSecondary}
+                title="Several videos on one subject, made to one format"
+              >
+                <ListVideo className="w-4 h-4" /> New series
+              </button>
+            )}
+            {comps !== null && !empty && (
               <ShapeMenu align="end" onPick={newVideo} onTemplate={newFromTemplate}>
                 <button disabled={creating} className={`${hasChat ? btnSecondary : btnPrimary} shrink-0`}>
                   {creating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
@@ -334,7 +377,7 @@ function Gallery({ navigate }: { navigate: (to: string) => void }) {
               </div>
             ))}
           </div>
-        ) : comps.length === 0 ? (
+        ) : empty ? (
           <EmptyState
             icon={<Video className="w-8 h-8" />}
             title="No videos yet"
@@ -352,33 +395,78 @@ function Gallery({ navigate }: { navigate: (to: string) => void }) {
             }
           />
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {comps.map((c) => (
-              <button
-                key={c.id}
-                onClick={() => navigate(`/${c.id}`)}
-                className={`${card} group text-left overflow-hidden hover:bg-surface-sunken`}
-              >
-                <div className="aspect-video bg-black overflow-hidden">
-                  <iframe
-                    src={`/api/compositions/${c.id}/preview?seek=${posterTime(c.html)}`}
-                    className="w-full h-full pointer-events-none"
-                    scrolling="no"
-                    tabIndex={-1}
-                    title={c.name}
-                  />
-                </div>
-                <div className="px-4 py-3">
-                  <div className="truncate text-body-sm font-medium">{c.name}</div>
-                  <div className="text-fine text-faint mt-0.5">Edited {fmtDate(c.updated_at)}</div>
-                </div>
-              </button>
-            ))}
-          </div>
+          <>
+            {series.length > 0 && (
+              <section className={`${card} overflow-hidden mb-8`} aria-label="Series">
+                <h2 className="flex items-center gap-2 px-4 h-12 border-b border-border text-heading-2">
+                  Series <span className="text-data text-muted tabular-nums">{series.length}</span>
+                </h2>
+                <ul className="divide-y divide-border">
+                  {series.map((s) => (
+                    <li key={s.id}>
+                      <button
+                        onClick={() => navigate(`/series/${s.id}`)}
+                        className="group w-full flex items-center gap-3 px-4 min-h-12 py-2 text-left hover:bg-surface-sunken"
+                      >
+                        <ListVideo className="w-4 h-4 shrink-0 text-muted" />
+                        <span className="flex-1 min-w-0">
+                          <span className="block truncate text-body-sm font-medium">{s.name}</span>
+                          {s.description && <span className="block truncate text-fine text-muted">{s.description}</span>}
+                        </span>
+                        <span className="text-data text-muted tabular-nums shrink-0">
+                          {s.video_count === 1 ? "1 video" : `${s.video_count} videos`}
+                        </span>
+                        <ChevronRight className="w-4 h-4 shrink-0 text-faint" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+            {series.length > 0 && comps.length > 0 && (
+              <h2 className="text-heading-2 mb-3">
+                Videos in no series <span className="ml-1 text-data text-muted tabular-nums">{comps.length}</span>
+              </h2>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {comps.map((c) => (
+                <VideoCard key={c.id} comp={c} onOpen={() => navigate(`/${c.id}`)} />
+              ))}
+            </div>
+          </>
         )}
 
       </div>
+      {newSeries && <NewSeriesDialog onClose={() => setNewSeries(false)} onCreated={(s) => navigate(`/series/${s.id}`)} />}
     </main>
+  );
+}
+
+/** A video in a grid: its poster frame, its name and when it was last edited.
+ *  In a series it also shows its place, and `actions` to move it. */
+function VideoCard({ comp, onOpen, place, actions }: { comp: Composition; onOpen: () => void; place?: number; actions?: React.ReactNode }) {
+  return (
+    <div className="relative min-w-0">
+      <button onClick={onOpen} className={`${card} group block w-full text-left overflow-hidden hover:bg-surface-sunken`}>
+        <div className="aspect-video bg-black overflow-hidden">
+          <iframe
+            src={`/api/compositions/${comp.id}/preview?seek=${posterTime(comp.html)}`}
+            className="w-full h-full pointer-events-none"
+            scrolling="no"
+            tabIndex={-1}
+            title={comp.name}
+          />
+        </div>
+        <div className={`px-4 py-3 ${actions ? "pr-20" : ""}`}>
+          <div className="truncate text-body-sm font-medium" title={comp.name}>
+            {place !== undefined && <span className="mr-1.5 text-muted tabular-nums">{place}</span>}
+            {comp.name}
+          </div>
+          <div className="text-fine text-faint mt-0.5">Edited {fmtDate(comp.updated_at)}</div>
+        </div>
+      </button>
+      {actions && <div className="absolute right-2 bottom-4 flex items-center">{actions}</div>}
+    </div>
   );
 }
 
@@ -561,15 +649,17 @@ function ShapeGlyph({ width, height }: { width: number; height: number }) {
  * Where a video starts from words. The prompt goes to the agent's chat as a
  * DRAFT: the user reads it there and presses send, so nothing runs on their
  * behalf from a box in someone else's app. Rendered only when there is a chat
- * to open (inside Clawnify); standalone the gallery keeps its button.
+ * to open (inside Clawnify); standalone the gallery keeps its button. On a
+ * series page the video is the series' next one, made to its format.
  */
-function DescribeVideo() {
+function DescribeVideo({ series }: { series?: string }) {
   const [text, setText] = useState("");
   const brief = text.trim();
 
   function ask() {
     if (!brief) return;
-    if (openChat(`Make a new video in OpenMotion: ${brief}`)) setText("");
+    const draft = series ? `Make the next video in the OpenMotion series "${series}": ${brief}` : `Make a new video in OpenMotion: ${brief}`;
+    if (openChat(draft)) setText("");
   }
 
   return (
@@ -586,7 +676,11 @@ function DescribeVideo() {
         rows={2}
         maxLength={1800}
         aria-label="Describe a video"
-        placeholder="Describe a video: what it is for, how long, vertical or landscape, the mood. Or paste a link to a web app and say what the demo should show."
+        placeholder={
+          series
+            ? "Describe the next video: what this one covers. The series already says the format."
+            : "Describe a video: what it is for, how long, vertical or landscape, the mood. Or paste a link to a web app and say what the demo should show."
+        }
         className="field resize-none"
       />
       <div className="flex items-center justify-between gap-3 mt-2">
@@ -596,6 +690,499 @@ function DescribeVideo() {
         </button>
       </div>
     </div>
+  );
+}
+
+// ── series ───────────────────────────────────────────────────────────
+
+/** A series' fields as typed. seriesBody() cleans them for the API. */
+interface SeriesDraft {
+  name: string;
+  description: string;
+  url: string;
+  notes: string;
+  template: TemplateId | null;
+  voice_id: string;
+}
+
+function seriesDraftOf(s?: SeriesSummary & { notes?: string }): SeriesDraft {
+  return {
+    name: s?.name ?? "",
+    description: s?.description ?? "",
+    url: s?.url ?? "",
+    notes: s?.notes ?? "",
+    template: s?.template ?? null,
+    voice_id: s?.voice_id ?? "",
+  };
+}
+
+/** What the API takes: trimmed, an empty optional field as null. */
+function seriesBody(d: SeriesDraft) {
+  return {
+    name: d.name.trim(),
+    description: d.description.trim(),
+    url: d.url.trim() || null,
+    notes: d.notes.trim(),
+    template: d.template,
+    voice_id: d.voice_id.trim() || null,
+  };
+}
+
+/** What is wrong with a draft before the server is asked, in the words of the
+ *  field on screen. Lengths are held by each field's maxLength. */
+function seriesProblems(d: SeriesDraft): Partial<Record<keyof SeriesDraft, string>> {
+  const url = d.url.trim();
+  return {
+    ...(d.name.trim() ? {} : { name: "A series needs a name." }),
+    ...(url && !/^https?:\/\/\S+$/i.test(url) ? { url: "A link starts with http:// or https://" } : {}),
+  };
+}
+
+/**
+ * A series' fields, for the New series dialog and the series page. On the
+ * page each is saved as you leave it: `onCommit`, given the change when it is
+ * a pick rather than typing. A field's problem shows under it once it is left.
+ */
+function SeriesFields({
+  draft,
+  set,
+  onCommit,
+  autoFocus,
+  compact,
+  revealAll,
+}: {
+  draft: SeriesDraft;
+  set: (patch: Partial<SeriesDraft>) => void;
+  onCommit?: (patch?: Partial<SeriesDraft>) => void;
+  autoFocus?: boolean;
+  /** A shorter notes box, so a dialog fits a small window. */
+  compact?: boolean;
+  /** Show every field's problem, left or not: after a refused submit. */
+  revealAll?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [left, setLeft] = useState<ReadonlySet<keyof SeriesDraft>>(new Set());
+  const ids = useId();
+  const chosen = draft.template ? templateOf(draft.template) : undefined;
+  const problems = seriesProblems(draft);
+  const leave = (field: keyof SeriesDraft) => () => {
+    setLeft((s) => new Set(s).add(field));
+    onCommit?.();
+  };
+  const shown = (field: keyof SeriesDraft) => (revealAll || left.has(field) ? problems[field] : undefined);
+  const problem = (field: keyof SeriesDraft) =>
+    shown(field) && (
+      <p id={`${ids}-${field}`} className="mt-1 text-fine text-danger">
+        {shown(field)}
+      </p>
+    );
+  const invalid = (field: keyof SeriesDraft) =>
+    shown(field) ? { "aria-invalid": true, "aria-describedby": `${ids}-${field}` } : {};
+  return (
+    <div className="space-y-3">
+      <div>
+        <Field label="Name">
+          <input
+            className={inputCls}
+            value={draft.name}
+            maxLength={120}
+            autoFocus={autoFocus}
+            placeholder="e.g. Product explainers"
+            onChange={(e) => set({ name: e.target.value })}
+            onBlur={leave("name")}
+            {...invalid("name")}
+          />
+        </Field>
+        {problem("name")}
+      </div>
+      <Field label="Subject">
+        <input
+          className={inputCls}
+          value={draft.description}
+          maxLength={300}
+          placeholder="What every video in it is about, in one line"
+          onChange={(e) => set({ description: e.target.value })}
+          onBlur={leave("description")}
+        />
+      </Field>
+      <div>
+        <Field label="Link (optional)">
+          <input
+            className={inputCls}
+            type="url"
+            value={draft.url}
+            maxLength={2000}
+            placeholder="https://"
+            onChange={(e) => set({ url: e.target.value })}
+            onBlur={leave("url")}
+            {...invalid("url")}
+          />
+        </Field>
+        {problem("url")}
+      </div>
+      <Field label="Format notes for the AI">
+        <textarea
+          className={`${inputCls} resize-y`}
+          rows={compact ? 3 : 5}
+          maxLength={8000}
+          value={draft.notes}
+          placeholder="e.g. About 60 seconds, vertical. Open on the problem, end on the logo. Plain words."
+          onChange={(e) => set({ notes: e.target.value })}
+          onBlur={leave("notes")}
+        />
+      </Field>
+      <div>
+        <span className="block text-label text-muted mb-1">Template for new videos</span>
+        <Popover open={open} onOpenChange={setOpen}>
+          <PopoverTrigger asChild>
+            <button type="button" className="field flex items-center gap-2 text-left" aria-label="Template for new videos">
+              <span className="flex-1 min-w-0 truncate">{chosen ? chosen.name : "None: each video picks its shape"}</span>
+              <ChevronDown className="w-4 h-4 shrink-0 text-faint" />
+            </button>
+          </PopoverTrigger>
+          <PopoverContent>
+            <Command label="Template" selected={draft.template ?? "none"}>
+              {[null, ...TEMPLATES].map((t) => (
+                <CommandItem
+                  key={t?.id ?? "none"}
+                  value={t?.id ?? "none"}
+                  onSelect={() => {
+                    setOpen(false);
+                    set({ template: t?.id ?? null });
+                    onCommit?.({ template: t?.id ?? null });
+                  }}
+                >
+                  <span className="flex-1 min-w-0">
+                    <span className="block truncate">{t ? t.name : "None"}</span>
+                    <span className="block truncate text-fine text-faint">{t ? t.hint : "Each new video picks its shape"}</span>
+                  </span>
+                  <Check className={`w-4 h-4 shrink-0 ${(t?.id ?? null) === draft.template ? "" : "invisible"}`} aria-hidden />
+                </CommandItem>
+              ))}
+            </Command>
+          </PopoverContent>
+        </Popover>
+      </div>
+      <Field label="Voice (optional)">
+        <input
+          className={inputCls}
+          value={draft.voice_id}
+          maxLength={100}
+          placeholder="An ElevenLabs voice id, for the voiceovers"
+          onChange={(e) => set({ voice_id: e.target.value })}
+          onBlur={leave("voice_id")}
+        />
+      </Field>
+    </div>
+  );
+}
+
+/** Making a series: its fields, then its page opens. */
+function NewSeriesDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (s: SeriesView) => void }) {
+  const [draft, setDraft] = useState<SeriesDraft>(() => seriesDraftOf());
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [tried, setTried] = useState(false);
+
+  async function create(e: React.FormEvent) {
+    e.preventDefault();
+    setTried(true);
+    if (Object.keys(seriesProblems(draft)).length) return;
+    setSaving(true);
+    try {
+      onCreated(await api.send<SeriesView>("POST", "/api/series", seriesBody(draft)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Dialog
+      title="New series"
+      description="Several videos on one subject, made to one format. Say the format once here: the AI follows it for every video in the series."
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className={btnGhost} onClick={onClose}>
+            Cancel <Kbd>esc</Kbd>
+          </button>
+          <button type="submit" form="new-series" className={btnPrimary} disabled={saving}>
+            {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />} Create series
+          </button>
+        </>
+      }
+    >
+      <form id="new-series" onSubmit={create} className="mt-4" noValidate>
+        <SeriesFields
+          draft={draft}
+          set={(patch) => {
+            setDraft((d) => ({ ...d, ...patch }));
+            setError(null);
+          }}
+          autoFocus
+          compact
+          revealAll={tried}
+        />
+        {error && (
+          <p role="status" className="mt-3 text-body-sm text-danger">
+            {error}
+          </p>
+        )}
+      </form>
+    </Dialog>
+  );
+}
+
+/** A series' details on its page, each saved as you leave it. */
+function SeriesDetails({ series, onSaved }: { series: SeriesView; onSaved: (s: SeriesView) => void }) {
+  const [draft, setDraft] = useState(() => seriesDraftOf(series));
+  const [error, setError] = useState<string | null>(null);
+  const latest = useRef(draft);
+  latest.current = draft;
+  // What the server holds. When the series arrives again (a save, the chat), a
+  // field takes the new value unless it holds unsaved typing.
+  const loaded = useRef(draft);
+  useEffect(() => {
+    const next = seriesDraftOf(series);
+    const before = loaded.current;
+    loaded.current = next;
+    setDraft((d) => {
+      const typed = seriesBody(d);
+      const was = seriesBody(before);
+      const incoming = seriesBody(next);
+      const out = { ...d } as Record<keyof SeriesDraft, unknown>;
+      for (const k of Object.keys(d) as (keyof SeriesDraft)[]) {
+        if (typed[k] !== incoming[k] && typed[k] === was[k]) out[k] = next[k];
+      }
+      return out as SeriesDraft;
+    });
+  }, [series]);
+
+  async function commit(patch?: Partial<SeriesDraft>) {
+    const draft = { ...latest.current, ...patch };
+    const next = seriesBody(draft);
+    const saved = seriesBody(loaded.current);
+    // A field with a problem shows it under itself and waits; the rest save.
+    const problems = seriesProblems(draft);
+    const changed = Object.fromEntries(
+      Object.entries(next).filter(([k, v]) => v !== saved[k as keyof typeof saved] && !(k in problems)),
+    );
+    if (!Object.keys(changed).length) return;
+    try {
+      onSaved(await api.send<SeriesView>("PUT", `/api/series/${series.id}`, changed));
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  return (
+    <section className={`${card} p-4 space-y-3`} aria-label="Series details">
+      <Zone>Details</Zone>
+      <SeriesFields
+        draft={draft}
+        set={(patch) => {
+          setDraft((d) => ({ ...d, ...patch }));
+          setError(null);
+        }}
+        onCommit={commit}
+      />
+      {error && (
+        <p role="status" className="text-fine text-danger">
+          {error}
+        </p>
+      )}
+      <p className="text-fine text-faint">Saved as you leave a field. The AI reads these before it writes each video in the series.</p>
+    </section>
+  );
+}
+
+/**
+ * One series: its videos in order, a new one made to its format, and its
+ * details, edited in place. The chat knows which series is open.
+ */
+function SeriesPage({ id, navigate }: { id: string; navigate: (to: string) => void }) {
+  // undefined = loading, null = not found.
+  const [view, setView] = useState<SeriesView | null | undefined>(undefined);
+  const [creating, setCreating] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const hasChat = useHasChat();
+  const [brand] = useBrand();
+
+  const load = useCallback(() => {
+    api.get<SeriesView>(`/api/series/${id}`).then(setView).catch(() => setView(null));
+  }, [id]);
+  useEffect(load, [load]);
+  useHostChanges(load);
+  useChatContext(view ? { label: "Series", record: { type: "series", id: view.id, label: view.name } } : { label: "Series" });
+
+  if (view === undefined) {
+    return <div className="flex-1 grid place-items-center text-body-sm text-faint">Loading…</div>;
+  }
+  if (view === null) {
+    return (
+      <div className="flex-1 grid place-items-center">
+        <EmptyState
+          icon={<AlertCircle className="w-8 h-8" />}
+          title="That series doesn’t exist"
+          body="It may have been deleted, or the link is wrong."
+          action={
+            <button onClick={() => navigate("/")} className={btnSecondary}>
+              <ArrowLeft className="w-4 h-4" /> Back to your videos
+            </button>
+          }
+        />
+      </div>
+    );
+  }
+  const s: SeriesView = view;
+  const template = s.template ? templateOf(s.template) : undefined;
+  const link = s.url && /^https?:\/\//i.test(s.url) ? s.url : null;
+
+  // A new video in the series: from its template when it has one, otherwise
+  // from the shape or template picked. A template's places are the AI's to
+  // fill, as from the gallery.
+  async function newVideo(pick: { shape?: Shape; template?: Template }) {
+    setCreating(true);
+    try {
+      const c = await api.send<Composition>(
+        "POST",
+        "/api/compositions",
+        pick.shape
+          ? { name: "Product launch title card", html: starterHtml(pick.shape.width, pick.shape.height, brand, brand?.logo?.key), series_id: s.id }
+          : { template: pick.template?.id, series_id: s.id },
+      );
+      navigate(`/${c.id}`);
+      if (hasChat && !pick.shape) openChat(`In the OpenMotion video "${c.name}", a template with empty places for a demo recording and for me: `);
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  // Shown at once; the answer is the order as saved.
+  async function move(index: number, by: -1 | 1) {
+    const videos = [...s.videos];
+    [videos[index], videos[index + by]] = [videos[index + by], videos[index]];
+    setView({ ...s, videos });
+    try {
+      setView(await api.send<SeriesView>("PUT", `/api/series/${s.id}/order`, { ids: videos.map((v) => v.id) }));
+    } catch {
+      load();
+    }
+  }
+
+  async function remove() {
+    await api.send("DELETE", `/api/series/${s.id}`);
+    navigate("/");
+  }
+
+  const newButton = (
+    <button disabled={creating} onClick={template ? () => newVideo({}) : undefined} className={hasChat ? btnSecondary : btnPrimary}>
+      {creating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+      New video
+    </button>
+  );
+
+  return (
+    <main className="flex-1 overflow-y-auto">
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8">
+        <div className="flex flex-wrap items-start justify-between gap-4 mb-6">
+          <div className="min-w-0 flex-1 basis-64">
+            <h1 className="text-heading-1 [overflow-wrap:anywhere]">
+              {s.name}
+              <span className="ml-2 text-data text-muted tabular-nums">{s.videos.length}</span>
+            </h1>
+            {s.description && <p className="text-body-sm text-muted mt-0.5">{s.description}</p>}
+            {link && (
+              <a href={link} target="_blank" rel="noreferrer" className="text-fine text-link underline [overflow-wrap:anywhere]">
+                {link}
+              </a>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button onClick={() => setConfirmDelete(true)} className={btnGhost}>
+              <Trash2 className="w-4 h-4" /> Delete series
+            </button>
+            {template ? (
+              newButton
+            ) : (
+              <ShapeMenu align="end" onPick={(shape) => newVideo({ shape })} onTemplate={(t) => newVideo({ template: t })}>
+                {newButton}
+              </ShapeMenu>
+            )}
+          </div>
+        </div>
+
+        {hasChat && <DescribeVideo series={s.name} />}
+
+        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,22rem)]">
+          <div className="min-w-0">
+            {s.videos.length === 0 ? (
+              <EmptyState
+                icon={<ListVideo className="w-8 h-8" />}
+                title="No videos in this series yet"
+                body={
+                  template
+                    ? `New video starts one from ${template.name}, in this series. A video you already have joins from its editor.`
+                    : "New video starts one in this series. A video you already have joins from its editor."
+                }
+              />
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {s.videos.map((v, i) => (
+                  <VideoCard
+                    key={v.id}
+                    comp={v}
+                    place={i + 1}
+                    onOpen={() => navigate(`/${v.id}`)}
+                    actions={
+                      <>
+                        <button
+                          onClick={() => move(i, -1)}
+                          disabled={i === 0}
+                          className={btnIcon}
+                          aria-label={`Move “${v.name}” earlier`}
+                          title="Move earlier"
+                        >
+                          <ChevronLeft className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={() => move(i, 1)}
+                          disabled={i === s.videos.length - 1}
+                          className={btnIcon}
+                          aria-label={`Move “${v.name}” later`}
+                          title="Move later"
+                        >
+                          <ChevronRight className="w-4 h-4" />
+                        </button>
+                      </>
+                    }
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+          <aside className="min-w-0 lg:sticky lg:top-6 self-start">
+            <SeriesDetails series={s} onSaved={setView} />
+          </aside>
+        </div>
+      </div>
+
+      {confirmDelete && (
+        <ConfirmDialog
+          title={`Delete “${s.name}”?`}
+          body={`${
+            s.videos.length === 0
+              ? "It has no videos."
+              : `${s.videos.length === 1 ? "Its video is" : `Its ${s.videos.length} videos are`} kept and move to the videos in no series.`
+          } Its subject and notes are deleted. This cannot be undone.`}
+          confirmLabel="Delete series"
+          onConfirm={remove}
+          onClose={() => setConfirmDelete(false)}
+        />
+      )}
+    </main>
   );
 }
 
@@ -1139,6 +1726,7 @@ function Editor({
                       <p className="text-fine text-faint mt-1.5">A starting point: change anything after.</p>
                     </div>
                   )}
+                  <SeriesPicker comp={comp} navigate={navigate} />
                   <div>
                     <div className="text-label text-muted mb-1">Inspector</div>
                     <p className="text-body-sm text-muted">
@@ -1245,6 +1833,68 @@ function Editor({
         </Panel>
       </Group>
     </main>
+  );
+}
+
+/** The series a video is in, from its editor: pick one to move the video to
+ *  its end, or No series to take it out. */
+function SeriesPicker({ comp, navigate }: { comp: Composition; navigate: (to: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [seriesId, setSeriesId] = useState(comp.series_id ?? null);
+  const [list, setList] = useState<SeriesSummary[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    api.get<SeriesSummary[]>("/api/series").then(setList).catch(() => setList([]));
+  }, [open]);
+  const current = list?.find((s) => s.id === seriesId);
+
+  async function pick(next: string | null) {
+    setOpen(false);
+    if (next === seriesId) return;
+    try {
+      const row = await api.send<Composition>("PUT", `/api/compositions/${comp.id}`, { series_id: next });
+      setSeriesId(row.series_id ?? null);
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  return (
+    <div>
+      <div className="text-label text-muted mb-1.5">Series</div>
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger asChild>
+          <button className={`${btnSecondary} w-full justify-between`}>
+            <span className="truncate">{seriesId ? (current?.name ?? "In a series") : "No series"}</span>
+            <ChevronDown className="w-4 h-4 shrink-0" />
+          </button>
+        </PopoverTrigger>
+        <PopoverContent>
+          <Command label="Series" selected={seriesId ?? "none"}>
+            <CommandItem value="none" onSelect={() => pick(null)}>
+              <span className="flex-1 min-w-0 truncate">No series</span>
+              <Check className={`w-4 h-4 shrink-0 ${seriesId ? "invisible" : ""}`} aria-hidden />
+            </CommandItem>
+            {(list ?? []).map((s) => (
+              <CommandItem key={s.id} value={s.id} onSelect={() => pick(s.id)}>
+                <span className="flex-1 min-w-0">
+                  <span className="block truncate">{s.name}</span>
+                  {s.description && <span className="block truncate text-fine text-faint">{s.description}</span>}
+                </span>
+                <Check className={`w-4 h-4 shrink-0 ${s.id === seriesId ? "" : "invisible"}`} aria-hidden />
+              </CommandItem>
+            ))}
+          </Command>
+        </PopoverContent>
+      </Popover>
+      {error && <p className="text-fine text-danger mt-1.5">{error}</p>}
+      {seriesId && (
+        <button onClick={() => navigate(`/series/${seriesId}`)} className={`${btnGhost} mt-1 -ml-2`}>
+          Open the series
+        </button>
+      )}
+    </div>
   );
 }
 
